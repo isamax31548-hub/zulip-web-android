@@ -111,7 +111,7 @@ browser.webRequest.onBeforeRequest.addListener(
       // Ignore malformed request bodies.
     }
   },
-  { urls: ["<all_urls>"] },
+  { urls: ["*://*/json/messages/flags*", "*://*/json/settings*"] },
   ["requestBody"],
 );
 

@@ -4,14 +4,20 @@ import android.Manifest
 import android.app.DownloadManager
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.hardware.display.DisplayManager
 import android.net.ConnectivityManager
 import android.net.Network
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.os.Environment
+import android.view.Display
 import android.view.Gravity
+import android.view.Surface
+import android.view.SurfaceHolder
+import android.view.SurfaceView
 import android.view.View
+import android.view.ViewGroup
 import android.webkit.URLUtil
 import android.widget.Button
 import android.widget.FrameLayout
@@ -21,6 +27,7 @@ import android.widget.TextView
 import android.widget.Toast
 import androidx.activity.OnBackPressedCallback
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.annotation.RequiresApi
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.content.ContextCompat
 import androidx.core.net.toUri
@@ -172,10 +179,17 @@ class MainActivity : AppCompatActivity(), GeckoRuntimeHolder.BridgeListener {
         root.addView(pb)
         root.addView(overlay)
         setContentView(root)
+        configureHighRefreshRate()
 
         ViewCompat.setOnApplyWindowInsetsListener(root) { view, insets ->
             val bars = insets.getInsets(WindowInsetsCompat.Type.systemBars() or WindowInsetsCompat.Type.ime())
-            view.setPadding(bars.left, bars.top, bars.right, bars.bottom)
+            if (view.paddingLeft != bars.left ||
+                view.paddingTop != bars.top ||
+                view.paddingRight != bars.right ||
+                view.paddingBottom != bars.bottom
+            ) {
+                view.setPadding(bars.left, bars.top, bars.right, bars.bottom)
+            }
             insets
         }
 
@@ -405,6 +419,7 @@ class MainActivity : AppCompatActivity(), GeckoRuntimeHolder.BridgeListener {
 
     override fun onResume() {
         super.onResume()
+        configureHighRefreshRate()
         val pendingFile = pendingInstallApkFile
         if (pendingFile != null && AppUpdater.canInstallPackages(this)) {
             pendingInstallApkFile = null
@@ -770,6 +785,86 @@ class MainActivity : AppCompatActivity(), GeckoRuntimeHolder.BridgeListener {
         if (!granted) {
             hasAskedNotificationPermission = true
             permissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+        }
+    }
+
+    internal fun configureHighRefreshRate() {
+        try {
+            val dm = getSystemService(DisplayManager::class.java) ?: return
+            val display = dm.getDisplay(Display.DEFAULT_DISPLAY) ?: return
+            val currentMode = display.mode ?: return
+            val bestMode = display.supportedModes
+                .filter {
+                    it.physicalWidth == currentMode.physicalWidth &&
+                        it.physicalHeight == currentMode.physicalHeight
+                }
+                .maxByOrNull { it.refreshRate }
+                ?: currentMode
+
+            if (bestMode.refreshRate > 60.5f) {
+                val attrs = window.attributes
+                if (attrs.preferredDisplayModeId != bestMode.modeId ||
+                    attrs.preferredRefreshRate != bestMode.refreshRate
+                ) {
+                    attrs.preferredDisplayModeId = bestMode.modeId
+                    attrs.preferredRefreshRate = bestMode.refreshRate
+                    window.attributes = attrs
+                }
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                    geckoView?.let { gv ->
+                        applySurfaceFrameRateRecursive(gv, bestMode.refreshRate)
+                    }
+                }
+            }
+        } catch (_: Throwable) {
+            // Best-effort high refresh rate hint.
+        }
+    }
+
+    private fun applySurfaceFrameRateRecursive(view: View, refreshRate: Float) {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) return
+        if (view is SurfaceView) {
+            Api30SurfaceHelper.apply(view, refreshRate)
+            return
+        }
+        if (view is ViewGroup) {
+            for (i in 0 until view.childCount) {
+                applySurfaceFrameRateRecursive(view.getChildAt(i), refreshRate)
+            }
+        }
+    }
+
+    @RequiresApi(Build.VERSION_CODES.R)
+    private object Api30SurfaceHelper {
+        private const val TAG_KEY = 0x5A554C50
+
+        fun apply(surfaceView: SurfaceView, refreshRate: Float) {
+            val holder = surfaceView.holder
+            applyToSurface(holder.surface, refreshRate)
+            if (surfaceView.getTag(TAG_KEY) == null) {
+                surfaceView.setTag(TAG_KEY, true)
+                holder.addCallback(
+                    object : SurfaceHolder.Callback {
+                        override fun surfaceCreated(h: SurfaceHolder) {
+                            applyToSurface(h.surface, refreshRate)
+                        }
+
+                        override fun surfaceChanged(h: SurfaceHolder, format: Int, width: Int, height: Int) {
+                            applyToSurface(h.surface, refreshRate)
+                        }
+
+                        override fun surfaceDestroyed(h: SurfaceHolder) = Unit
+                    },
+                )
+            }
+        }
+
+        internal fun applyToSurface(surface: Surface?, refreshRate: Float) {
+            if (surface == null || !surface.isValid) return
+            try {
+                surface.setFrameRate(refreshRate, Surface.FRAME_RATE_COMPATIBILITY_DEFAULT)
+            } catch (_: Throwable) {
+            }
         }
     }
 }

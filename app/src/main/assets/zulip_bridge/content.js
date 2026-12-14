@@ -25,6 +25,19 @@
   let applyingFont = false;
   const mainViewStack = [];
 
+  // Scroll performance & coalescing state (active only in Zulip chat UI).
+  let chatUiActive = false;
+  let lastChatUiCheckMs = 0;
+  let isTouching = false;
+  let lastScrollY = 0;
+  let lastScrollEventMs = 0;
+  let lastForwardedScrollMs = 0;
+  let lastEdgeCheckMs = 0;
+  let cachedAtEdge = true;
+  let pendingScrollSync = false;
+  let scrollSettleTimer = null;
+  let dispatchingSyntheticScroll = false;
+
   function getHashCategory(hash) {
     return String(hash || "")
       .replace(/^#/, "")
@@ -68,6 +81,41 @@
     return el.offsetWidth > 0 || el.offsetHeight > 0 || el.getClientRects().length > 0;
   }
 
+  function ensurePerfStyle() {
+    if (document.getElementById("zulip-android-perf-style")) return;
+    const parent = document.head || document.documentElement;
+    if (!parent) return;
+    const style = document.createElement("style");
+    style.id = "zulip-android-perf-style";
+    style.textContent = `
+      .message_header,
+      .recipient_row_date,
+      #floating_recipient_bar,
+      #scroll-to-bottom-button-container,
+      .message-feed-loading-banner {
+        overflow-anchor: none !important;
+      }
+      @media (hover: none) and (pointer: coarse) {
+        .message_header .recipient_bar_controls,
+        .messagebox .message_control_button,
+        .reveal-hidden-message {
+          transition: none !important;
+        }
+        #scroll-to-bottom-button,
+        .copy_message {
+          backdrop-filter: none !important;
+        }
+      }
+    `;
+    parent.appendChild(style);
+  }
+
+  function activateChatUiOptimizations() {
+    if (chatUiActive) return;
+    chatUiActive = true;
+    ensurePerfStyle();
+  }
+
   function applyFontSize(px) {
     targetFontSizePx = px;
     if (px < 12 || px > 24) return;
@@ -94,6 +142,10 @@
 
   function reportMeta() {
     try {
+      const chatUi = isChatUi();
+      if (chatUi) {
+        activateChatUiOptimizations();
+      }
       const csrfEl = document.querySelector('input[name="csrfmiddlewaretoken"]');
       const csrf = csrfEl ? (csrfEl.value || "") : "";
       browser.runtime
@@ -101,7 +153,7 @@
           type: "pageMeta",
           url: window.location.href,
           csrf,
-          isChatUi: isChatUi(),
+          isChatUi: chatUi,
         })
         .then((res) => {
           if (res && typeof res.fontSizePx === "number") {
@@ -135,6 +187,94 @@
         list.appendChild(li);
       });
     } catch (e) {}
+  }
+
+  function flushSyntheticScroll() {
+    if (!pendingScrollSync || !chatUiActive) return;
+    pendingScrollSync = false;
+    lastForwardedScrollMs = performance.now();
+    dispatchingSyntheticScroll = true;
+    try {
+      document.dispatchEvent(new Event("scroll", { bubbles: false, cancelable: false }));
+    } finally {
+      dispatchingSyntheticScroll = false;
+    }
+  }
+
+  function scheduleScrollSettle(delayMs) {
+    if (scrollSettleTimer !== null) {
+      clearTimeout(scrollSettleTimer);
+    }
+    scrollSettleTimer = setTimeout(() => {
+      scrollSettleTimer = null;
+      if (isTouching) {
+        return;
+      }
+      const elapsed = performance.now() - lastScrollEventMs;
+      if (elapsed < 100) {
+        scheduleScrollSettle(110 - elapsed);
+        return;
+      }
+      flushSyntheticScroll();
+    }, delayMs);
+  }
+
+  function onWindowScrollCapture(ev) {
+    if (dispatchingSyntheticScroll) return;
+    if (ev.target !== document) return;
+
+    const now = performance.now();
+    if (!chatUiActive) {
+      if (now - lastChatUiCheckMs > 400) {
+        lastChatUiCheckMs = now;
+        if (isChatUi()) {
+          activateChatUiOptimizations();
+        }
+      }
+      if (!chatUiActive) return;
+    }
+
+    const y = window.scrollY;
+    const dt = now - lastScrollEventMs;
+    const dy = Math.abs(y - lastScrollY);
+    lastScrollEventMs = now;
+    lastScrollY = y;
+
+    if (y <= 8) {
+      cachedAtEdge = true;
+    } else if (now - lastEdgeCheckMs > 180) {
+      lastEdgeCheckMs = now;
+      const root = document.documentElement;
+      cachedAtEdge = root ? (window.innerHeight + y >= root.scrollHeight - 12) : false;
+    }
+
+    if (cachedAtEdge) {
+      pendingScrollSync = false;
+      if (scrollSettleTimer !== null) {
+        clearTimeout(scrollSettleTimer);
+        scrollSettleTimer = null;
+      }
+      lastForwardedScrollMs = now;
+      return;
+    }
+
+    const velocityPxPerMs = (dt > 0 && dt < 250) ? (dy / dt) : 0;
+    const shouldCoalesce =
+      isTouching ||
+      velocityPxPerMs > 0.35 ||
+      (now - lastForwardedScrollMs) < 180;
+
+    if (shouldCoalesce) {
+      ev.stopImmediatePropagation();
+      pendingScrollSync = true;
+      if (!isTouching) {
+        scheduleScrollSettle(120);
+      }
+      return;
+    }
+
+    pendingScrollSync = false;
+    lastForwardedScrollMs = now;
   }
 
   function handleSpaBack() {
@@ -261,34 +401,95 @@
     return { action: "exit_app" };
   }
 
+  function isPopoverCandidate(node) {
+    if (!node || node.nodeType !== 1) return false;
+    if (node.hasAttribute && node.hasAttribute("data-tippy-root")) return true;
+    const id = node.id || "";
+    if (id === "gear-menu-dropdown" || id === "personal-menu-dropdown") return true;
+    if (node.classList && node.classList.contains("popover")) return true;
+    return false;
+  }
+
+  function setupDomHooks() {
+    applyFontSize(targetFontSizePx);
+    reportMeta();
+    injectMenuEntry();
+    setTimeout(reportMeta, 1500);
+
+    if (document.documentElement) {
+      const rootStyleObserver = new MutationObserver(() => {
+        if (applyingFont || targetFontSizePx < 12 || targetFontSizePx > 24) return;
+        const current = document.documentElement.style.getPropertyValue("--base-font-size-px").trim();
+        if (current !== `${targetFontSizePx}px`) {
+          applyFontSize(targetFontSizePx);
+        }
+      });
+      rootStyleObserver.observe(document.documentElement, {
+        attributes: true,
+        attributeFilter: ["style"],
+      });
+    }
+
+    // Lightweight direct-child observer on document.body (subtree: false -> zero scroll overhead).
+    if (document.body) {
+      const bodyObserver = new MutationObserver((mutations) => {
+        for (let i = 0; i < mutations.length; i += 1) {
+          const added = mutations[i].addedNodes;
+          for (let j = 0; j < added.length; j += 1) {
+            if (isPopoverCandidate(added[j])) {
+              injectMenuEntry();
+              return;
+            }
+          }
+        }
+      });
+      bodyObserver.observe(document.body, { childList: true, subtree: false });
+    }
+
+    document.addEventListener(
+      "click",
+      (ev) => {
+        const target = ev.target;
+        if (target && target.closest && target.closest("#gear-menu, #personal-menu")) {
+          requestAnimationFrame(injectMenuEntry);
+          setTimeout(injectMenuEntry, 60);
+        }
+      },
+      true,
+    );
+  }
+
   recordCurrentHash();
   window.addEventListener("hashchange", recordCurrentHash);
   window.addEventListener("popstate", recordCurrentHash);
 
-  applyFontSize(targetFontSizePx);
-  reportMeta();
-  injectMenuEntry();
-  setTimeout(reportMeta, 1500);
-
-  if (document.documentElement) {
-    const rootStyleObserver = new MutationObserver(() => {
-      if (applyingFont || targetFontSizePx < 12 || targetFontSizePx > 24) return;
-      const current = document.documentElement.style.getPropertyValue("--base-font-size-px").trim();
-      if (current !== `${targetFontSizePx}px`) {
-        applyFontSize(targetFontSizePx);
+  window.addEventListener(
+    "touchstart",
+    () => {
+      isTouching = true;
+      if (scrollSettleTimer !== null) {
+        clearTimeout(scrollSettleTimer);
+        scrollSettleTimer = null;
       }
-    });
-    rootStyleObserver.observe(document.documentElement, {
-      attributes: true,
-      attributeFilter: ["style"],
-    });
-  }
+    },
+    { passive: true, capture: true },
+  );
 
-  if (document.body) {
-    const observer = new MutationObserver(() => {
-      injectMenuEntry();
-    });
-    observer.observe(document.body, { childList: true, subtree: true });
+  const onTouchRelease = (ev) => {
+    if (ev.touches && ev.touches.length > 0) return;
+    isTouching = false;
+    if (pendingScrollSync) {
+      scheduleScrollSettle(90);
+    }
+  };
+  window.addEventListener("touchend", onTouchRelease, { passive: true, capture: true });
+  window.addEventListener("touchcancel", onTouchRelease, { passive: true, capture: true });
+  window.addEventListener("scroll", onWindowScrollCapture, true);
+
+  if (document.readyState === "loading") {
+    document.addEventListener("DOMContentLoaded", setupDomHooks, { once: true });
+  } else {
+    setupDomHooks();
   }
 
   browser.runtime.onMessage.addListener((msg) => {

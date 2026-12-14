@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <color name="zulip_brand">#6492FE</color>
+    <color name="zulip_brand_dark">#3B6CE0</color>
+    <color name="window_bg">#FFFFFF</color>
+</resources>

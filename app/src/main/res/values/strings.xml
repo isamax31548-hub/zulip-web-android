@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">Zulip Web</string>
+    <string name="shortcut_settings_short">Уведомления</string>
+    <string name="shortcut_settings_long">Настройки фоновых уведомлений</string>
+    <string name="setup_title">Подключение к Zulip</string>
+    <string name="settings_title">Фоновые уведомления</string>
+</resources>

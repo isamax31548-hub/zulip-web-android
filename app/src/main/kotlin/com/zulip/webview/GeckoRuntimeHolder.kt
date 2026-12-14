@@ -10,6 +10,7 @@ import org.mozilla.geckoview.GeckoRuntime
 import org.mozilla.geckoview.GeckoRuntimeSettings
 import org.mozilla.geckoview.StorageController
 import org.mozilla.geckoview.WebExtension
+import java.io.File
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 
@@ -58,6 +59,9 @@ object GeckoRuntimeHolder {
             .loginAutofillEnabled(true)
             .extensionsWebAPIEnabled(true)
             .consoleOutput(false)
+            .apply {
+                ensureGeckoConfigFile(appCtx)?.let { configFilePath(it) }
+            }
             .build()
 
         val created = GeckoRuntime.create(appCtx, settings)
@@ -257,6 +261,28 @@ object GeckoRuntimeHolder {
                     }
                 }
             }
+        }
+    }
+
+    private fun ensureGeckoConfigFile(appCtx: Context): String? {
+        return try {
+            val file = File(appCtx.filesDir, "geckoview-config.yaml")
+            val yaml = """
+                prefs:
+                  apz.y_skate_size_multiplier: "4.0"
+                  apz.y_stationary_size_multiplier: "3.5"
+                  apz.y_skate_highmem_adjust: "1.0"
+                  apz.danger_zone_y: 400
+                  apz.min_skate_speed: "0.5"
+                  gfx.webrender.picture-tile-height: 1024
+                  gfx.webrender.enable-low-priority-pool: true
+            """.trimIndent() + "\n"
+            if (!file.exists() || file.readText() != yaml) {
+                file.writeText(yaml)
+            }
+            file.absolutePath
+        } catch (_: Throwable) {
+            null
         }
     }
 

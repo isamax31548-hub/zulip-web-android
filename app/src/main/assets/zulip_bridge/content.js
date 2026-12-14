@@ -36,12 +36,6 @@
   let scrollSettleTimer = null;
   let dispatchingSyntheticScroll = false;
 
-  // WebRender PictureCache sticky header windowing state.
-  let stickyObserver = null;
-  const observedMessageLists = new WeakSet();
-  const observedRecipientRows = new WeakSet();
-  let messageListsContainerObserved = false;
-
   function getHashCategory(hash) {
     return String(hash || "")
       .replace(/^#/, "")
@@ -99,10 +93,10 @@
       .message-feed-loading-banner {
         overflow-anchor: none !important;
       }
-      /* Keep WebRender PictureCache within its 16-slice GPU tile budget in Combined Feed:
-         only .recipient_row blocks within +-1100px of the viewport use position: sticky.
-         Offscreen headers use position: relative (identical flow box height, 0px layout shift). */
-      #message-lists-container .recipient_row:not(.zv-sticky-near) > .message_header {
+      /* Keep WebRender PictureCache strictly within 5 slices (<= MAX_CACHE_SLICES 16)
+         with ZERO mid-scroll DOM/class/spatial-tree mutations: only the single active
+         .sticky_header (updated by Zulip after scroll settles) uses position: sticky. */
+      #message-lists-container .message_header:not(.sticky_header) {
         position: relative !important;
         box-shadow: none !important;
       }
@@ -121,94 +115,10 @@
     parent.appendChild(style);
   }
 
-  function ensureStickyObserver() {
-    if (stickyObserver || typeof IntersectionObserver === "undefined") return;
-    stickyObserver = new IntersectionObserver(
-      (entries) => {
-        for (let i = 0; i < entries.length; i += 1) {
-          const entry = entries[i];
-          if (entry.isIntersecting) {
-            entry.target.classList.add("zv-sticky-near");
-          } else {
-            entry.target.classList.remove("zv-sticky-near");
-          }
-        }
-      },
-      {
-        root: null,
-        rootMargin: "1100px 0px 1100px 0px",
-      },
-    );
-  }
-
-  function observeRecipientRow(row) {
-    if (!row || row.nodeType !== 1) return;
-    if (!row.classList || !row.classList.contains("recipient_row")) return;
-    if (observedRecipientRows.has(row)) return;
-    observedRecipientRows.add(row);
-    ensureStickyObserver();
-    try {
-      const rect = row.getBoundingClientRect();
-      if (rect.bottom >= -1100 && rect.top <= window.innerHeight + 1100) {
-        row.classList.add("zv-sticky-near");
-      }
-    } catch (e) {}
-    if (stickyObserver) {
-      stickyObserver.observe(row);
-    }
-  }
-
-  function attachMessageListObserver(listEl) {
-    if (!listEl || listEl.nodeType !== 1 || observedMessageLists.has(listEl)) return;
-    observedMessageLists.add(listEl);
-
-    const children = listEl.children;
-    for (let i = 0; i < children.length; i += 1) {
-      observeRecipientRow(children[i]);
-    }
-
-    // Non-subtree observer: only fires when whole .recipient_row groups are added.
-    const listObserver = new MutationObserver((mutations) => {
-      for (let i = 0; i < mutations.length; i += 1) {
-        const added = mutations[i].addedNodes;
-        for (let j = 0; j < added.length; j += 1) {
-          observeRecipientRow(added[j]);
-        }
-      }
-    });
-    listObserver.observe(listEl, { childList: true, subtree: false });
-  }
-
-  function initStickyVirtualization() {
-    const container = document.getElementById("message-lists-container");
-    if (!container) return;
-    ensureStickyObserver();
-
-    const lists = container.children;
-    for (let i = 0; i < lists.length; i += 1) {
-      attachMessageListObserver(lists[i]);
-    }
-
-    if (!messageListsContainerObserved) {
-      messageListsContainerObserved = true;
-      const containerObserver = new MutationObserver((mutations) => {
-        for (let i = 0; i < mutations.length; i += 1) {
-          const added = mutations[i].addedNodes;
-          for (let j = 0; j < added.length; j += 1) {
-            attachMessageListObserver(added[j]);
-          }
-        }
-      });
-      containerObserver.observe(container, { childList: true, subtree: false });
-    }
-  }
-
   function activateChatUiOptimizations() {
-    if (!chatUiActive) {
-      chatUiActive = true;
-      ensurePerfStyle();
-    }
-    initStickyVirtualization();
+    if (chatUiActive) return;
+    chatUiActive = true;
+    ensurePerfStyle();
   }
 
   function applyFontSize(px) {
@@ -510,7 +420,6 @@
     reportMeta();
     injectMenuEntry();
     setTimeout(reportMeta, 1500);
-    setTimeout(initStickyVirtualization, 2500);
 
     if (document.documentElement) {
       const rootStyleObserver = new MutationObserver(() => {

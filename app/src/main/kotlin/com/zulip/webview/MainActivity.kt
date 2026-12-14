@@ -500,7 +500,7 @@ class MainActivity : AppCompatActivity(), GeckoRuntimeHolder.BridgeListener {
             MotionEvent.ACTION_MOVE,
             MotionEvent.ACTION_UP,
             MotionEvent.ACTION_CANCEL,
-            -> vsyncKeepAliveView?.boost(1800L)
+            -> vsyncKeepAliveView?.boost(2500L)
         }
         return super.dispatchTouchEvent(ev)
     }

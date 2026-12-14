@@ -1,7 +1,7 @@
 {
   "manifest_version": 2,
   "name": "Zulip Android Bridge",
-  "version": "1.2.2",
+  "version": "1.2.3",
   "browser_specific_settings": {
     "gecko": {
       "id": "zulip-bridge@zulipmobile.webview"

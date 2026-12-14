@@ -25,18 +25,22 @@
   let applyingFont = false;
   const mainViewStack = [];
 
-  // Scroll performance & coalescing state (active only in Zulip chat UI).
+  // Scroll performance & zero-leak coalescing state (active only in Zulip chat UI).
   let chatUiActive = false;
   let lastChatUiCheckMs = 0;
   let isTouching = false;
-  let lastScrollY = 0;
   let lastScrollEventMs = 0;
-  let lastForwardedScrollMs = 0;
   let lastEdgeCheckMs = 0;
-  let cachedAtEdge = true;
+  let cachedAtBottomEdge = false;
   let pendingScrollSync = false;
   let scrollSettleTimer = null;
   let dispatchingSyntheticScroll = false;
+
+  // WebRender PictureCache sticky header windowing state.
+  let stickyObserver = null;
+  const observedMessageLists = new WeakSet();
+  const observedRecipientRows = new WeakSet();
+  let messageListsContainerObserved = false;
 
   function getHashCategory(hash) {
     return String(hash || "")
@@ -95,6 +99,13 @@
       .message-feed-loading-banner {
         overflow-anchor: none !important;
       }
+      /* Keep WebRender PictureCache within its 16-slice GPU tile budget in Combined Feed:
+         only .recipient_row blocks within +-1100px of the viewport use position: sticky.
+         Offscreen headers use position: relative (identical flow box height, 0px layout shift). */
+      #message-lists-container .recipient_row:not(.zv-sticky-near) > .message_header {
+        position: relative !important;
+        box-shadow: none !important;
+      }
       @media (hover: none) and (pointer: coarse) {
         .message_header .recipient_bar_controls,
         .messagebox .message_control_button,
@@ -110,10 +121,94 @@
     parent.appendChild(style);
   }
 
+  function ensureStickyObserver() {
+    if (stickyObserver || typeof IntersectionObserver === "undefined") return;
+    stickyObserver = new IntersectionObserver(
+      (entries) => {
+        for (let i = 0; i < entries.length; i += 1) {
+          const entry = entries[i];
+          if (entry.isIntersecting) {
+            entry.target.classList.add("zv-sticky-near");
+          } else {
+            entry.target.classList.remove("zv-sticky-near");
+          }
+        }
+      },
+      {
+        root: null,
+        rootMargin: "1100px 0px 1100px 0px",
+      },
+    );
+  }
+
+  function observeRecipientRow(row) {
+    if (!row || row.nodeType !== 1) return;
+    if (!row.classList || !row.classList.contains("recipient_row")) return;
+    if (observedRecipientRows.has(row)) return;
+    observedRecipientRows.add(row);
+    ensureStickyObserver();
+    try {
+      const rect = row.getBoundingClientRect();
+      if (rect.bottom >= -1100 && rect.top <= window.innerHeight + 1100) {
+        row.classList.add("zv-sticky-near");
+      }
+    } catch (e) {}
+    if (stickyObserver) {
+      stickyObserver.observe(row);
+    }
+  }
+
+  function attachMessageListObserver(listEl) {
+    if (!listEl || listEl.nodeType !== 1 || observedMessageLists.has(listEl)) return;
+    observedMessageLists.add(listEl);
+
+    const children = listEl.children;
+    for (let i = 0; i < children.length; i += 1) {
+      observeRecipientRow(children[i]);
+    }
+
+    // Non-subtree observer: only fires when whole .recipient_row groups are added.
+    const listObserver = new MutationObserver((mutations) => {
+      for (let i = 0; i < mutations.length; i += 1) {
+        const added = mutations[i].addedNodes;
+        for (let j = 0; j < added.length; j += 1) {
+          observeRecipientRow(added[j]);
+        }
+      }
+    });
+    listObserver.observe(listEl, { childList: true, subtree: false });
+  }
+
+  function initStickyVirtualization() {
+    const container = document.getElementById("message-lists-container");
+    if (!container) return;
+    ensureStickyObserver();
+
+    const lists = container.children;
+    for (let i = 0; i < lists.length; i += 1) {
+      attachMessageListObserver(lists[i]);
+    }
+
+    if (!messageListsContainerObserved) {
+      messageListsContainerObserved = true;
+      const containerObserver = new MutationObserver((mutations) => {
+        for (let i = 0; i < mutations.length; i += 1) {
+          const added = mutations[i].addedNodes;
+          for (let j = 0; j < added.length; j += 1) {
+            attachMessageListObserver(added[j]);
+          }
+        }
+      });
+      containerObserver.observe(container, { childList: true, subtree: false });
+    }
+  }
+
   function activateChatUiOptimizations() {
-    if (chatUiActive) return;
-    chatUiActive = true;
-    ensurePerfStyle();
+    if (!chatUiActive) {
+      chatUiActive = true;
+      ensurePerfStyle();
+    }
+    initStickyVirtualization();
   }
 
   function applyFontSize(px) {
@@ -190,15 +285,20 @@
   }
 
   function flushSyntheticScroll() {
-    if (!pendingScrollSync || !chatUiActive) return;
+    if (!pendingScrollSync || !chatUiActive || isTouching) return;
     pendingScrollSync = false;
-    lastForwardedScrollMs = performance.now();
-    dispatchingSyntheticScroll = true;
-    try {
-      document.dispatchEvent(new Event("scroll", { bubbles: false, cancelable: false }));
-    } finally {
-      dispatchingSyntheticScroll = false;
-    }
+    requestAnimationFrame(() => {
+      if (isTouching) {
+        pendingScrollSync = true;
+        return;
+      }
+      dispatchingSyntheticScroll = true;
+      try {
+        document.dispatchEvent(new Event("scroll", { bubbles: false, cancelable: false }));
+      } finally {
+        dispatchingSyntheticScroll = false;
+      }
+    });
   }
 
   function scheduleScrollSettle(delayMs) {
@@ -211,8 +311,8 @@
         return;
       }
       const elapsed = performance.now() - lastScrollEventMs;
-      if (elapsed < 100) {
-        scheduleScrollSettle(110 - elapsed);
+      if (elapsed < 170) {
+        scheduleScrollSettle(180 - elapsed);
         return;
       }
       flushSyntheticScroll();
@@ -234,47 +334,42 @@
       if (!chatUiActive) return;
     }
 
-    const y = window.scrollY;
-    const dt = now - lastScrollEventMs;
-    const dy = Math.abs(y - lastScrollY);
     lastScrollEventMs = now;
-    lastScrollY = y;
+    const y = window.scrollY;
 
-    if (y <= 8) {
-      cachedAtEdge = true;
-    } else if (now - lastEdgeCheckMs > 180) {
-      lastEdgeCheckMs = now;
-      const root = document.documentElement;
-      cachedAtEdge = root ? (window.innerHeight + y >= root.scrollHeight - 12) : false;
-    }
-
-    if (cachedAtEdge) {
+    // Pass immediately only at hard top/bottom document boundaries (velocity == 0)
+    // so infinite-scroll history fetches trigger without delay.
+    if (y <= 2) {
       pendingScrollSync = false;
       if (scrollSettleTimer !== null) {
         clearTimeout(scrollSettleTimer);
         scrollSettleTimer = null;
       }
-      lastForwardedScrollMs = now;
       return;
     }
 
-    const velocityPxPerMs = (dt > 0 && dt < 250) ? (dy / dt) : 0;
-    const shouldCoalesce =
-      isTouching ||
-      velocityPxPerMs > 0.35 ||
-      (now - lastForwardedScrollMs) < 180;
+    if (cachedAtBottomEdge || (now - lastEdgeCheckMs) > 250) {
+      lastEdgeCheckMs = now;
+      const root = document.documentElement;
+      cachedAtBottomEdge = root ? (window.innerHeight + y >= root.scrollHeight - 4) : false;
+    }
 
-    if (shouldCoalesce) {
-      ev.stopImmediatePropagation();
-      pendingScrollSync = true;
-      if (!isTouching) {
-        scheduleScrollSettle(120);
+    if (cachedAtBottomEdge) {
+      pendingScrollSync = false;
+      if (scrollSettleTimer !== null) {
+        clearTimeout(scrollSettleTimer);
+        scrollSettleTimer = null;
       }
       return;
     }
 
-    pendingScrollSync = false;
-    lastForwardedScrollMs = now;
+    // Suppress ALL intermediate scroll events while touching or coasting at any speed.
+    // Zulip receives ONE clean synthetic scroll event 180ms after motion completely stops.
+    ev.stopImmediatePropagation();
+    pendingScrollSync = true;
+    if (!isTouching) {
+      scheduleScrollSettle(180);
+    }
   }
 
   function handleSpaBack() {
@@ -415,6 +510,7 @@
     reportMeta();
     injectMenuEntry();
     setTimeout(reportMeta, 1500);
+    setTimeout(initStickyVirtualization, 2500);
 
     if (document.documentElement) {
       const rootStyleObserver = new MutationObserver(() => {
@@ -479,7 +575,7 @@
     if (ev.touches && ev.touches.length > 0) return;
     isTouching = false;
     if (pendingScrollSync) {
-      scheduleScrollSettle(90);
+      scheduleScrollSettle(180);
     }
   };
   window.addEventListener("touchend", onTouchRelease, { passive: true, capture: true });

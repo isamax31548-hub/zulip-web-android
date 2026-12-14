@@ -2,8 +2,10 @@ package com.zulip.webview
 
 import android.Manifest
 import android.app.DownloadManager
+import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.graphics.Canvas
 import android.hardware.display.DisplayManager
 import android.net.ConnectivityManager
 import android.net.Network
@@ -11,8 +13,10 @@ import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.os.Environment
+import android.os.SystemClock
 import android.view.Display
 import android.view.Gravity
+import android.view.MotionEvent
 import android.view.Surface
 import android.view.SurfaceHolder
 import android.view.SurfaceView
@@ -61,6 +65,7 @@ class MainActivity : AppCompatActivity(), GeckoRuntimeHolder.BridgeListener {
     internal var progressBar: ProgressBar? = null
     internal var offlineOverlay: LinearLayout? = null
     internal var offlineReasonText: TextView? = null
+    private var vsyncKeepAliveView: VsyncKeepAliveView? = null
 
     internal var currentUrl: String? = null
     internal var canGoBack: Boolean = false
@@ -178,6 +183,14 @@ class MainActivity : AppCompatActivity(), GeckoRuntimeHolder.BridgeListener {
 
         root.addView(pb)
         root.addView(overlay)
+        val keepAlive = VsyncKeepAliveView(this).apply {
+            layoutParams = FrameLayout.LayoutParams(1, 1)
+            isClickable = false
+            isFocusable = false
+            importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
+        }
+        vsyncKeepAliveView = keepAlive
+        root.addView(keepAlive)
         setContentView(root)
         configureHighRefreshRate()
 
@@ -479,6 +492,17 @@ class MainActivity : AppCompatActivity(), GeckoRuntimeHolder.BridgeListener {
         geckoSession?.setActive(false)
         BackgroundSyncPrefs.setAppInForeground(applicationContext, false)
         ZulipBackgroundScheduler.scheduleNext(applicationContext)
+    }
+
+    override fun dispatchTouchEvent(ev: MotionEvent): Boolean {
+        when (ev.actionMasked) {
+            MotionEvent.ACTION_DOWN,
+            MotionEvent.ACTION_MOVE,
+            MotionEvent.ACTION_UP,
+            MotionEvent.ACTION_CANCEL,
+            -> vsyncKeepAliveView?.boost(1800L)
+        }
+        return super.dispatchTouchEvent(ev)
     }
 
     override fun onDestroy() {
@@ -862,8 +886,45 @@ class MainActivity : AppCompatActivity(), GeckoRuntimeHolder.BridgeListener {
         internal fun applyToSurface(surface: Surface?, refreshRate: Float) {
             if (surface == null || !surface.isValid) return
             try {
-                surface.setFrameRate(refreshRate, Surface.FRAME_RATE_COMPATIBILITY_DEFAULT)
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                    Api31SurfaceHelper.setSeamlessFrameRate(surface, refreshRate)
+                } else {
+                    surface.setFrameRate(refreshRate, Surface.FRAME_RATE_COMPATIBILITY_DEFAULT)
+                }
             } catch (_: Throwable) {
+            }
+        }
+    }
+
+    @RequiresApi(Build.VERSION_CODES.S)
+    private object Api31SurfaceHelper {
+        fun setSeamlessFrameRate(surface: Surface, refreshRate: Float) {
+            surface.setFrameRate(
+                refreshRate,
+                Surface.FRAME_RATE_COMPATIBILITY_DEFAULT,
+                Surface.CHANGE_FRAME_RATE_ONLY_IF_SEAMLESS,
+            )
+        }
+    }
+
+    internal class VsyncKeepAliveView(context: Context) : View(context) {
+        private var activeUntilUptimeMs: Long = 0L
+        private var pulsing: Boolean = false
+
+        fun boost(durationMs: Long) {
+            activeUntilUptimeMs = SystemClock.uptimeMillis() + durationMs
+            if (!pulsing) {
+                pulsing = true
+                postInvalidateOnAnimation()
+            }
+        }
+
+        override fun onDraw(canvas: Canvas) {
+            if (SystemClock.uptimeMillis() < activeUntilUptimeMs) {
+                canvas.drawColor(0x01000000)
+                postInvalidateOnAnimation()
+            } else {
+                pulsing = false
             }
         }
     }

@@ -39,6 +39,9 @@ object ChromiumEngineHolder {
     private var activeWebContentsRef: WeakReference<WebContents>? = null
 
     @Volatile
+    private var cookiesRestoredForProcess: Boolean = false
+
+    @Volatile
     internal var bridgeListener: BridgeListener? = null
 
     fun isSystemDarkMode(context: Context): Boolean {
@@ -171,7 +174,35 @@ object ChromiumEngineHolder {
         }
     }
 
+    fun restoreCookiesBeforeLaunch(context: Context, onReady: () -> Unit) {
+        if (cookiesRestoredForProcess) {
+            mainHandler.post(onReady)
+            return
+        }
+        val appCtx = context.applicationContext
+        cdpExecutor.execute {
+            try {
+                for (attempt in 0 until 15) {
+                    if (ChromiumCookieHelper.restorePersistedCookiesViaCdp(appCtx)) {
+                        break
+                    }
+                    if (attempt < 14) {
+                        try {
+                            Thread.sleep(50L)
+                        } catch (_: InterruptedException) {
+                            break
+                        }
+                    }
+                }
+            } finally {
+                cookiesRestoredForProcess = true
+                mainHandler.post(onReady)
+            }
+        }
+    }
+
     fun requestCookieSync(context: Context) {
+        if (!cookiesRestoredForProcess) return
         val appCtx = context.applicationContext
         val serverUrl = BackgroundSyncPrefs.getSession(appCtx).serverUrl?.trimEnd('/') ?: return
         cdpExecutor.execute {
@@ -203,6 +234,7 @@ object ChromiumEngineHolder {
 
     fun clearCookiesForServerChange(context: Context) {
         val appCtx = context.applicationContext
+        ChromiumCookieHelper.deleteCookieVault(appCtx)
         cdpExecutor.execute {
             ChromiumCookieHelper.clearAllCookiesViaCdp(appCtx)
         }

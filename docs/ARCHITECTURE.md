@@ -1,4 +1,4 @@
-# Архитектура Zulip Web Android (`v1.3.0`)
+# Архитектура Zulip Web Android (`v1.3.2`)
 
 Документ описывает внутреннее устройство приложения, встроенный движок **Chromium 160 (`ContentShell` / Blink)**, синхронизацию куки, фоновый опрос без push-сервисов и автоматическую сборку.
 
@@ -45,10 +45,11 @@ flowchart TD
 
 ## 3. Синхронизация куки и фоновый опрос без push-сервисов
 
-- **In-memory CDP через `LocalSocket` (`ChromiumCookieHelper`):**
+- **In-memory CDP через `LocalSocket` и сохранение сессии (`ChromiumCookieHelper`):**
   - `ContentShell` поднимает локальный абстрактный сокет `@zulip_web_com.zulipmobile.webview_devtools`, защищённый проверкой `SO_PEERCRED` (`CanUserConnectToDevTools`: доступ разрешён только нашему `uid`).
-  - При загрузке страницы и уходе приложения в фон `ChromiumCookieHelper.syncCookiesViaCdp` забирает актуальные куки (включая `HttpOnly` `__Host-sessionid` и `__Host-csrftoken`) через `Storage.getCookies` и сохраняет в `BackgroundSyncPrefs`.
-- **SQLite fallback:** при холодном фоновом запуске `ZulipPollWorker` может дополнительно прочитать `<filesDir>/chromium_profile/.../Cookies` в режиме `OPEN_READONLY`.
+  - Так как `ContentShell` по умолчанию держит `CookieMonster` только в памяти, при коммите навигации, загрузке страницы и уходе в фон `ChromiumCookieHelper.syncCookiesViaCdp` забирает актуальные куки (включая `HttpOnly` `__Host-sessionid` и `__Host-csrftoken`) через `Storage.getCookies`, атомарно сохраняет их в приватный файл `<filesDir>/chromium_cookies_vault.json` и обновляет `BackgroundSyncPrefs`.
+  - При холодном запуске (`MainActivity.onBrowserStartupComplete`) `ChromiumEngineHolder.restoreCookiesBeforeLaunch` восстанавливает куки из `chromium_cookies_vault.json` в Chromium через `Storage.setCookies` **до** вызова `ShellManager.launchShell(targetUrl)`, чтобы пользователь не разлогинивался после выгрузки процесса Android.
+- **Vault & SQLite fallback:** при холодном фоновом запуске `ZulipPollWorker` может прочитать `chromium_cookies_vault.json` или `<filesDir>/chromium_profile/.../Cookies` в режиме `OPEN_READONLY`.
 - **Экономичный опрос (`ZulipPollEngine`):** использует короткий `GET /json/events?dont_block=true` по адаптивному расписанию `AlarmManager.setAndAllowWhileIdle` (3 → 5 → 10 → 15 → 30 мин) и полностью останавливается, пока приложение открыто на экране.
 
 ---

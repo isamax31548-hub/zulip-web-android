@@ -109,6 +109,14 @@ class ZulipSessionApiClient(private val context: Context) {
     fun getWebViewCookieHeader(serverUrl: String): String? {
         val stored = BackgroundSyncPrefs.getCookieHeader(context)
         if (hasSessionCookie(stored)) return stored
+        val fromVault = ChromiumCookieHelper.readCookiesFromVault(context, serverUrl)
+        if (fromVault != null && hasSessionCookie(fromVault.cookieHeader)) {
+            BackgroundSyncPrefs.setCookieHeader(context, fromVault.cookieHeader)
+            if (fromVault.csrfCookie.isNotBlank()) {
+                BackgroundSyncPrefs.updateCsrfAndUser(context, csrfToken = fromVault.csrfCookie)
+            }
+            return fromVault.cookieHeader
+        }
         val fromSqlite = ChromiumCookieHelper.readCookiesFromSqlite(context, serverUrl)
         if (fromSqlite != null && hasSessionCookie(fromSqlite.cookieHeader)) {
             BackgroundSyncPrefs.setCookieHeader(context, fromSqlite.cookieHeader)

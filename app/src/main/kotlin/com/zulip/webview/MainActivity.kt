@@ -251,8 +251,12 @@ class MainActivity : AppCompatActivity(), ChromiumEngineHolder.BridgeListener {
         isBrowserStarted = true
         val sm = shellManager ?: return
         val targetUrl = buildInitialTargetUrl() ?: return
-        sm.launchShell(targetUrl)
-        sm.activeShell?.let { attachToShell(it) }
+        ChromiumEngineHolder.restoreCookiesBeforeLaunch(applicationContext) {
+            if (isFinishing || isDestroyed) return@restoreCookiesBeforeLaunch
+            val activeSm = shellManager ?: return@restoreCookiesBeforeLaunch
+            activeSm.launchShell(targetUrl)
+            activeSm.activeShell?.let { attachToShell(it) }
+        }
     }
 
     internal fun attachToShell(shell: Shell) {
@@ -294,6 +298,9 @@ class MainActivity : AppCompatActivity(), ChromiumEngineHolder.BridgeListener {
                 val url = navigationHandle.url?.spec ?: ""
                 if (url.isNotBlank() && !navigationHandle.isErrorPage) {
                     currentUrl = url
+                    if (url.startsWith("http")) {
+                        ChromiumEngineHolder.requestCookieSync(applicationContext)
+                    }
                 }
                 if (navigationHandle.isDownload) {
                     scheduleInternalDownloadsExport()

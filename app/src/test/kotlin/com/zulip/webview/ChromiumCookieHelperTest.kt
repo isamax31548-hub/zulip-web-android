@@ -12,7 +12,10 @@ import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.annotation.Config
+import java.io.DataInputStream
 import java.io.File
+import java.io.InputStream
+import java.net.SocketTimeoutException
 
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [31])
@@ -99,5 +102,124 @@ class ChromiumCookieHelperTest {
         } finally {
             tmpFile.delete()
         }
+    }
+
+    @Test
+    fun sanitizeCdpCookieForRestoreHandlesHostSessionDomainAndExpired() {
+        val now = 1_750_000_000.0
+
+        val hostCookie = JSONObject().apply {
+            put("name", "__Host-sessionid")
+            put("value", "sess_secret")
+            put("domain", "chat.company.ru")
+            put("path", "/")
+            put("secure", true)
+            put("httpOnly", true)
+            put("expires", now + 86400.0)
+            put("sameSite", "Lax")
+            put("priority", "High")
+            put("sourceScheme", "Secure")
+            put("sourcePort", 443)
+            put("size", 30) // extra CDP field should be stripped
+        }
+        val cleanHost = ChromiumCookieHelper.sanitizeCdpCookieForRestore(hostCookie, now)
+        assertNotNull(cleanHost)
+        assertEquals("__Host-sessionid", cleanHost!!.getString("name"))
+        assertEquals("chat.company.ru", cleanHost.getString("domain"))
+        assertTrue(cleanHost.getBoolean("httpOnly"))
+        assertTrue(cleanHost.getBoolean("secure"))
+        assertEquals("Lax", cleanHost.getString("sameSite"))
+        assertEquals(443, cleanHost.getInt("sourcePort"))
+        assertFalse(cleanHost.has("size"))
+
+        // Session cookie (expires <= 0) must be kept without an "expires" field.
+        val sessionCookie = JSONObject().apply {
+            put("name", "KC_RESTART")
+            put("value", "abc")
+            put("domain", ".company.ru")
+            put("path", "/")
+            put("secure", true)
+            put("httpOnly", true)
+            put("expires", -1.0)
+            put("sameSite", "UnknownValue")
+        }
+        val cleanSession = ChromiumCookieHelper.sanitizeCdpCookieForRestore(sessionCookie, now)
+        assertNotNull(cleanSession)
+        assertEquals(".company.ru", cleanSession!!.getString("domain"))
+        assertFalse(cleanSession.has("expires"))
+        assertFalse(cleanSession.has("sameSite"))
+
+        // Expired persistent cookie must be pruned.
+        val expiredCookie = JSONObject().apply {
+            put("name", "old_cookie")
+            put("value", "dead")
+            put("domain", "chat.company.ru")
+            put("expires", now - 60.0)
+        }
+        assertNull(ChromiumCookieHelper.sanitizeCdpCookieForRestore(expiredCookie, now))
+    }
+
+    @Test
+    fun saveAndLoadCookieVaultRoundTripsAndPrunesExpired() {
+        val now = 1_750_000_000.0
+        val tmpFile = File.createTempFile("chromium_vault_", ".json")
+        try {
+            val arr = JSONArray().apply {
+                put(
+                    JSONObject().apply {
+                        put("name", "__Host-sessionid")
+                        put("value", "vault_sess")
+                        put("domain", "chat.company.ru")
+                        put("path", "/")
+                        put("secure", true)
+                        put("httpOnly", true)
+                        put("expires", now + 3600.0)
+                    },
+                )
+                put(
+                    JSONObject().apply {
+                        put("name", "expired_one")
+                        put("value", "gone")
+                        put("domain", "chat.company.ru")
+                        put("expires", now - 10.0)
+                    },
+                )
+            }
+            assertTrue(ChromiumCookieHelper.saveCookiesToVaultFile(tmpFile, arr, now))
+            val loaded = ChromiumCookieHelper.loadRawCookiesFromVault(tmpFile)
+            assertNotNull(loaded)
+            assertEquals(1, loaded!!.length())
+            assertEquals("__Host-sessionid", loaded.getJSONObject(0).getString("name"))
+            assertEquals("vault_sess", loaded.getJSONObject(0).getString("value"))
+        } finally {
+            tmpFile.delete()
+        }
+    }
+
+    @Test
+    fun readHttpResponseBodyDoesNotWaitForEofWhenContentLengthPresent() {
+        val body = """{"webSocketDebuggerUrl":"ws://127.0.0.1/dev"}"""
+        val raw = ("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n" +
+            "Content-Length: ${body.toByteArray(Charsets.UTF_8).size}\r\n\r\n$body")
+            .toByteArray(Charsets.UTF_8)
+
+        val keepAliveStream = object : InputStream() {
+            private var pos = 0
+            override fun read(): Int {
+                if (pos >= raw.size) throw SocketTimeoutException("keep-alive socket did not close")
+                return raw[pos++].toInt() and 0xFF
+            }
+
+            override fun read(b: ByteArray, off: Int, len: Int): Int {
+                if (pos >= raw.size) throw SocketTimeoutException("keep-alive socket did not close")
+                val n = minOf(len, raw.size - pos)
+                System.arraycopy(raw, pos, b, off, n)
+                pos += n
+                return n
+            }
+        }
+
+        val parsed = ChromiumCookieHelper.readHttpResponseBody(DataInputStream(keepAliveStream))
+        assertEquals(body, parsed)
     }
 }

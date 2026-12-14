@@ -119,7 +119,7 @@ class SettingsActivity : AppCompatActivity() {
             text = "Обновить веб-UI"
             setOnClickListener {
                 setResult(RESULT_RELOAD_WEB_CACHE)
-                GeckoRuntimeHolder.clearWebCache(applicationContext)
+                ChromiumEngineHolder.clearWebCache(applicationContext)
                 Toast.makeText(
                     this@SettingsActivity,
                     "Кэш веб-интерфейса очищен; страница будет обновлена",
@@ -152,7 +152,7 @@ class SettingsActivity : AppCompatActivity() {
                     val current = BackgroundSyncPrefs.getSettings(applicationContext)
                     if (current.webFontSizePx != chosen) {
                         saveAndReschedule(current.copy(webFontSizePx = chosen))
-                        GeckoRuntimeHolder.pushFontSize(chosen)
+                        ChromiumEngineHolder.pushFontSize(chosen)
                     }
                 }
                 override fun onNothingSelected(parent: AdapterView<*>?) {}

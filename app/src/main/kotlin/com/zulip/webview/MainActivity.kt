@@ -1,11 +1,11 @@
 package com.zulip.webview
 
 import android.Manifest
+import android.annotation.SuppressLint
 import android.app.DownloadManager
-import android.content.Context
+import android.content.ContentValues
 import android.content.Intent
 import android.content.pm.PackageManager
-import android.graphics.Canvas
 import android.hardware.display.DisplayManager
 import android.net.ConnectivityManager
 import android.net.Network
@@ -13,15 +13,17 @@ import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.os.Environment
-import android.os.SystemClock
+import android.os.Handler
+import android.os.Looper
+import android.provider.MediaStore
 import android.view.Display
 import android.view.Gravity
-import android.view.MotionEvent
 import android.view.Surface
 import android.view.SurfaceHolder
 import android.view.SurfaceView
 import android.view.View
 import android.view.ViewGroup
+import android.webkit.JavascriptInterface
 import android.webkit.URLUtil
 import android.widget.Button
 import android.widget.FrameLayout
@@ -44,70 +46,55 @@ import com.zulip.webview.background.ZulipBackgroundScheduler
 import com.zulip.webview.background.ZulipSessionApiClient
 import com.zulip.webview.updater.AppUpdateUi
 import com.zulip.webview.updater.AppUpdater
+import org.chromium.base.library_loader.LibraryLoader
+import org.chromium.content_public.browser.BrowserStartupController
+import org.chromium.content_public.browser.DeviceUtils
+import org.chromium.content_public.browser.GlobalRenderFrameHostId
+import org.chromium.content_public.browser.JavascriptInjector
+import org.chromium.content_public.browser.LoadUrlParams
+import org.chromium.content_public.browser.NavigationHandle
+import org.chromium.content_public.browser.Page
+import org.chromium.content_public.browser.WebContents
+import org.chromium.content_public.browser.WebContentsObserver
+import org.chromium.content_shell.Shell
+import org.chromium.content_shell.ShellManager
+import org.chromium.ui.base.ActivityWindowAndroid
+import org.chromium.ui.base.IntentRequestTracker
+import org.chromium.url.GURL
 import org.json.JSONArray
-import org.mozilla.geckoview.AllowOrDeny
-import org.mozilla.geckoview.GeckoResult
-import org.mozilla.geckoview.GeckoRuntime
-import org.mozilla.geckoview.GeckoSession
-import org.mozilla.geckoview.GeckoSessionSettings
-import org.mozilla.geckoview.GeckoView
-import org.mozilla.geckoview.WebRequestError
-import org.mozilla.geckoview.WebResponse
+import org.json.JSONObject
 import java.io.File
 import java.util.concurrent.Executors
 
-class MainActivity : AppCompatActivity(), GeckoRuntimeHolder.BridgeListener {
+class MainActivity : AppCompatActivity(), ChromiumEngineHolder.BridgeListener {
     private val verifyExecutor = Executors.newSingleThreadExecutor()
+    private val mainHandler = Handler(Looper.getMainLooper())
 
-    internal var geckoView: GeckoView? = null
-    internal var geckoSession: GeckoSession? = null
-    private var geckoRuntime: GeckoRuntime? = null
+    internal var shellManager: ShellManager? = null
+    private var intentRequestTracker: IntentRequestTracker? = null
+    private var windowAndroid: ActivityWindowAndroid? = null
+    private var observedWebContents: WebContents? = null
+    private var webContentsObserver: WebContentsObserver? = null
+
     internal var progressBar: ProgressBar? = null
     internal var offlineOverlay: LinearLayout? = null
     internal var offlineReasonText: TextView? = null
-    private var vsyncKeepAliveView: VsyncKeepAliveView? = null
 
     internal var currentUrl: String? = null
-    internal var canGoBack: Boolean = false
     internal var isChatSessionAuthenticated: Boolean = false
+    private var isCurrentPageError: Boolean = false
     private var isVerifyingSession: Boolean = false
+    private var isBrowserStarted: Boolean = false
     private var pendingNarrowHash: String? = null
     private var hasAskedNotificationPermission: Boolean = false
     private var networkCallback: ConnectivityManager.NetworkCallback? = null
-
-    internal var pendingFilePrompt: GeckoSession.PromptDelegate.FilePrompt? = null
-    internal var pendingFileResult: GeckoResult<GeckoSession.PromptDelegate.PromptResponse>? = null
     internal var pendingInstallApkFile: File? = null
 
-    internal val fileChooserLauncher = registerForActivityResult(
-        ActivityResultContracts.StartActivityForResult(),
-    ) { result ->
-        val prompt = pendingFilePrompt
-        val geckResult = pendingFileResult
-        pendingFilePrompt = null
-        pendingFileResult = null
-        if (prompt == null || geckResult == null) return@registerForActivityResult
-
-        if (result.resultCode != RESULT_OK || result.data == null) {
-            geckResult.complete(prompt.dismiss())
-            return@registerForActivityResult
-        }
-
-        val data = result.data!!
-        val uris = mutableListOf<Uri>()
-        val clip = data.clipData
-        if (clip != null) {
-            for (i in 0 until clip.itemCount) {
-                clip.getItemAt(i).uri?.let { uris.add(it) }
-            }
-        } else {
-            data.data?.let { uris.add(it) }
-        }
-
-        if (uris.isEmpty()) {
-            geckResult.complete(prompt.dismiss())
-        } else {
-            geckResult.complete(prompt.confirm(this, uris.toTypedArray()))
+    private val cachedBridgeScript: String by lazy {
+        try {
+            assets.open("zulip_bridge.js").bufferedReader(Charsets.UTF_8).use { it.readText() }
+        } catch (_: Throwable) {
+            ""
         }
     }
 
@@ -115,7 +102,7 @@ class MainActivity : AppCompatActivity(), GeckoRuntimeHolder.BridgeListener {
         ActivityResultContracts.StartActivityForResult(),
     ) { result ->
         if (result.resultCode == SettingsActivity.RESULT_RELOAD_WEB_CACHE) {
-            GeckoRuntimeHolder.clearWebCache(applicationContext)
+            ChromiumEngineHolder.clearWebCache(applicationContext)
             loadServerHome()
         }
     }
@@ -152,45 +139,13 @@ class MainActivity : AppCompatActivity(), GeckoRuntimeHolder.BridgeListener {
         val overlay = buildOfflineOverlay()
         offlineOverlay = overlay
 
-        val viewCreated = try {
-            val rt = GeckoRuntimeHolder.getOrCreate(applicationContext)
-            geckoRuntime = rt
-            GeckoRuntimeHolder.setBridgeListener(this)
-            GeckoRuntimeHolder.pushServerUrl(session.serverUrl)
-
-            val gv = GeckoView(this).apply {
-                layoutParams = FrameLayout.LayoutParams(
-                    FrameLayout.LayoutParams.MATCH_PARENT,
-                    FrameLayout.LayoutParams.MATCH_PARENT,
-                )
-            }
-            geckoView = gv
-            root.addView(gv)
-
-            val gs = createAndConfigureSession()
-            gs.open(rt)
-            gv.setSession(gs)
-            geckoSession = gs
-            true
-        } catch (t: Throwable) {
-            geckoView = null
-            geckoSession = null
-            offlineReasonText?.text =
-                "Движок GeckoView недоступен на этом устройстве: ${t.localizedMessage ?: t.javaClass.simpleName}"
+        val chromiumReady = initChromiumEngine(root, savedInstanceState)
+        if (!chromiumReady) {
             overlay.visibility = View.VISIBLE
-            false
         }
 
         root.addView(pb)
         root.addView(overlay)
-        val keepAlive = VsyncKeepAliveView(this).apply {
-            layoutParams = FrameLayout.LayoutParams(1, 1)
-            isClickable = false
-            isFocusable = false
-            importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
-        }
-        vsyncKeepAliveView = keepAlive
-        root.addView(keepAlive)
         setContentView(root)
         configureHighRefreshRate()
 
@@ -208,198 +163,296 @@ class MainActivity : AppCompatActivity(), GeckoRuntimeHolder.BridgeListener {
 
         registerBackNavigation()
         registerConnectivityWatcher()
-
-        if (viewCreated) {
-            loadServerHome()
-        }
         maybeCheckForAppUpdateInBackground()
     }
 
-    private fun createAndConfigureSession(): GeckoSession {
-        val settings = GeckoSessionSettings.Builder()
-            .userAgentMode(GeckoSessionSettings.USER_AGENT_MODE_MOBILE)
-            .viewportMode(GeckoSessionSettings.VIEWPORT_MODE_MOBILE)
-            .allowJavascript(true)
-            .build()
+    private fun initChromiumEngine(root: FrameLayout, savedInstanceState: Bundle?): Boolean {
+        return try {
+            ChromiumEngineHolder.ensureCommandLineInitialized(applicationContext)
+            ChromiumEngineHolder.setBridgeListener(this)
+            DeviceUtils.updateDeviceSpecificUserAgentSwitch(this)
+            LibraryLoader.getInstance().ensureInitialized()
 
-        return GeckoSession(settings).apply {
-            navigationDelegate = object : GeckoSession.NavigationDelegate {
-                override fun onLocationChange(
-                    session: GeckoSession,
-                    url: String?,
-                    perms: MutableList<GeckoSession.PermissionDelegate.ContentPermission>,
-                    hasUserGesture: Boolean,
-                ) {
-                    currentUrl = url
-                    val serverUrl = BackgroundSyncPrefs.getSession(applicationContext).serverUrl
-                    if (ZulipNavigationPolicy.isZulipAuthUrl(url, serverUrl)) {
-                        isChatSessionAuthenticated = false
-                    }
-                }
+            val sm = ShellManager(this, null).apply {
+                layoutParams = FrameLayout.LayoutParams(
+                    FrameLayout.LayoutParams.MATCH_PARENT,
+                    FrameLayout.LayoutParams.MATCH_PARENT,
+                )
+            }
+            shellManager = sm
+            root.addView(sm)
 
-                override fun onCanGoBack(session: GeckoSession, canGoBack: Boolean) {
-                    this@MainActivity.canGoBack = canGoBack
-                }
+            val tracker = IntentRequestTracker.createFromActivity(this)
+            intentRequestTracker = tracker
+            val win = ActivityWindowAndroid(this, true, tracker, null, true)
+            windowAndroid = win
+            tracker.restoreInstanceState(savedInstanceState)
+            sm.setWindow(win)
 
-                override fun onLoadRequest(
-                    session: GeckoSession,
-                    request: GeckoSession.NavigationDelegate.LoadRequest,
-                ): GeckoResult<AllowOrDeny> {
-                    val uri = runCatching { request.uri.toUri() }.getOrNull()
-                        ?: return GeckoResult.fromValue(AllowOrDeny.ALLOW)
-                    val serverUrl = BackgroundSyncPrefs.getSession(applicationContext).serverUrl
-
-                    val external = ZulipNavigationPolicy.shouldOpenExternally(
-                        targetUri = uri,
-                        isRedirect = request.isRedirect,
-                        serverUrl = serverUrl,
-                        currentUrl = currentUrl,
-                        triggerUrl = request.triggerUri,
-                        isChatSessionAuthenticated = isChatSessionAuthenticated,
-                    )
-                    if (external) {
-                        openExternalUri(uri)
-                        return GeckoResult.fromValue(AllowOrDeny.DENY)
-                    }
-
-                    if (request.target == GeckoSession.NavigationDelegate.TARGET_WINDOW_NEW) {
-                        session.loadUri(request.uri)
-                        return GeckoResult.fromValue(AllowOrDeny.DENY)
-                    }
-
-                    return GeckoResult.fromValue(AllowOrDeny.ALLOW)
-                }
-
-                override fun onNewSession(
-                    session: GeckoSession,
-                    uri: String,
-                ): GeckoResult<GeckoSession> {
-                    val parsed = runCatching { uri.toUri() }.getOrNull()
-                    val serverUrl = BackgroundSyncPrefs.getSession(applicationContext).serverUrl
-                    if (parsed != null) {
-                        val external = ZulipNavigationPolicy.shouldOpenExternally(
-                            targetUri = parsed,
-                            isRedirect = false,
-                            serverUrl = serverUrl,
-                            currentUrl = currentUrl,
-                            triggerUrl = currentUrl,
-                            isChatSessionAuthenticated = isChatSessionAuthenticated,
-                        )
-                        if (external) {
-                            openExternalUri(parsed)
-                        } else {
-                            session.loadUri(uri)
-                        }
-                    }
-                    return GeckoResult.fromValue(null)
-                }
-
-                override fun onLoadError(
-                    session: GeckoSession,
-                    uri: String?,
-                    error: WebRequestError,
-                ): GeckoResult<String>? {
-                    offlineReasonText?.text = formatLoadError(error)
-                    offlineOverlay?.visibility = View.VISIBLE
-                    return null
+            sm.contentViewRenderView?.let { renderView ->
+                renderView.setSurfaceViewBackgroundColor(ContextCompat.getColor(this, R.color.window_bg))
+                renderView.surfaceView?.let { sv ->
+                    win.setAnimationPlaceholderView(sv)
                 }
             }
 
-            progressDelegate = object : GeckoSession.ProgressDelegate {
-                override fun onProgressChange(session: GeckoSession, progress: Int) {
-                    progressBar?.progress = progress
-                    progressBar?.visibility = if (progress in 1..99) View.VISIBLE else View.GONE
-                }
-
-                override fun onPageStop(session: GeckoSession, success: Boolean) {
-                    if (success) {
-                        offlineOverlay?.visibility = View.GONE
-                        GeckoRuntimeHolder.requestCookieSync()
-                        verifySessionIfNeeded()
-                        applyPendingNarrowIfReady()
-                    }
-                }
-            }
-
-            promptDelegate = object : GeckoSession.PromptDelegate {
-                override fun onFilePrompt(
-                    session: GeckoSession,
-                    prompt: GeckoSession.PromptDelegate.FilePrompt,
-                ): GeckoResult<GeckoSession.PromptDelegate.PromptResponse> {
-                    pendingFileResult?.let { prevRes ->
-                        pendingFilePrompt?.let { prevPrompt ->
-                            prevRes.complete(prevPrompt.dismiss())
-                        }
-                    }
-                    val geckResult = GeckoResult<GeckoSession.PromptDelegate.PromptResponse>()
-                    pendingFilePrompt = prompt
-                    pendingFileResult = geckResult
-
-                    val intent = Intent(Intent.ACTION_GET_CONTENT).apply {
-                        addCategory(Intent.CATEGORY_OPENABLE)
-                        val mimes = prompt.mimeTypes?.filter { it.isNotBlank() }.orEmpty()
-                        type = if (mimes.size == 1) mimes.first() else "*/*"
-                        if (mimes.size > 1) {
-                            putExtra(Intent.EXTRA_MIME_TYPES, mimes.toTypedArray())
-                        }
-                        if (prompt.type == GeckoSession.PromptDelegate.FilePrompt.Type.MULTIPLE) {
-                            putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true)
+            sm.setOnHierarchyChangeListener(
+                object : ViewGroup.OnHierarchyChangeListener {
+                    override fun onChildViewAdded(parent: View?, child: View?) {
+                        if (child is Shell) {
+                            attachToShell(child)
                         }
                     }
 
-                    try {
-                        fileChooserLauncher.launch(intent)
-                    } catch (_: Exception) {
-                        pendingFilePrompt = null
-                        pendingFileResult = null
-                        geckResult.complete(prompt.dismiss())
-                    }
-                    return geckResult
-                }
+                    override fun onChildViewRemoved(parent: View?, child: View?) = Unit
+                },
+            )
+
+            val controller = BrowserStartupController.getInstance()
+            if (controller.isFullBrowserStarted) {
+                onBrowserStartupComplete()
+            } else {
+                controller.startBrowserProcessesAsync(
+                    1, // LibraryProcessType.PROCESS_BROWSER
+                    true,
+                    false,
+                    false,
+                    object : BrowserStartupController.StartupCallback {
+                        override fun onSuccess(metrics: BrowserStartupController.StartupMetrics?) {
+                            if (!isFinishing && !isDestroyed) {
+                                onBrowserStartupComplete()
+                            }
+                        }
+
+                        override fun onFailure() {
+                            if (!isFinishing && !isDestroyed) {
+                                offlineReasonText?.text = "Не удалось запустить движок Chromium"
+                                offlineOverlay?.visibility = View.VISIBLE
+                            }
+                        }
+                    },
+                )
             }
-
-            contentDelegate = object : GeckoSession.ContentDelegate {
-                override fun onExternalResponse(session: GeckoSession, response: WebResponse) {
-                    val url = response.uri
-                    val contentDisposition = response.headers.entries
-                        .firstOrNull { it.key.equals("Content-Disposition", ignoreCase = true) }
-                        ?.value
-                        ?: ""
-                    val mimeType = response.headers.entries
-                        .firstOrNull { it.key.equals("Content-Type", ignoreCase = true) }
-                        ?.value
-                        ?: ""
-                    try {
-                        response.body?.close()
-                    } catch (_: Throwable) {
-                    }
-                    enqueueAuthenticatedDownload(url, contentDisposition, mimeType)
-                }
-
-                override fun onCrash(session: GeckoSession) {
-                    recreateAndReloadSession()
-                }
-
-                override fun onKill(session: GeckoSession) {
-                    recreateAndReloadSession()
-                }
-            }
+            true
+        } catch (t: Throwable) {
+            android.util.Log.e("ZulipChromium", "Chromium init failed", t)
+            shellManager = null
+            windowAndroid = null
+            intentRequestTracker = null
+            offlineReasonText?.text =
+                "Движок Chromium недоступен на этом устройстве: ${t.localizedMessage ?: t.javaClass.simpleName}"
+            false
         }
     }
 
-    internal fun recreateAndReloadSession() {
-        val rt = geckoRuntime ?: return
-        val gv = geckoView ?: return
+    internal fun onBrowserStartupComplete() {
+        isBrowserStarted = true
+        val sm = shellManager ?: return
+        val targetUrl = buildInitialTargetUrl() ?: return
+        sm.launchShell(targetUrl)
+        sm.activeShell?.let { attachToShell(it) }
+    }
+
+    internal fun attachToShell(shell: Shell) {
+        hideShellToolbar(shell)
+        configureHighRefreshRate()
+
+        val wc = shell.webContents ?: return
+        if (wc === observedWebContents) return
+
+        webContentsObserver?.observe(null)
+        observedWebContents = wc
+        ChromiumEngineHolder.attachWebContents(wc)
+
         try {
-            gv.releaseSession()
-            geckoSession?.close()
+            JavascriptInjector.fromWebContents(wc).addPossiblyUnsafeInterface(
+                ZulipNativeBridge(),
+                "ZulipNative",
+                JavascriptInterface::class.java,
+            )
         } catch (_: Throwable) {
         }
-        val fresh = createAndConfigureSession()
-        fresh.open(rt)
-        gv.setSession(fresh)
-        geckoSession = fresh
-        loadServerHome()
+
+        webContentsObserver = object : WebContentsObserver(wc) {
+            override fun loadProgressChanged(progress: Float) {
+                val pct = (progress * 100f).toInt().coerceIn(0, 100)
+                progressBar?.progress = pct
+                progressBar?.visibility = if (pct in 1..99) View.VISIBLE else View.GONE
+            }
+
+            override fun didStartNavigationInPrimaryMainFrame(navigationHandle: NavigationHandle) {
+                handleNavigationEvent(wc, navigationHandle)
+            }
+
+            override fun didRedirectNavigation(navigationHandle: NavigationHandle) {
+                handleNavigationEvent(wc, navigationHandle)
+            }
+
+            override fun didFinishNavigationInPrimaryMainFrame(navigationHandle: NavigationHandle) {
+                val url = navigationHandle.url?.spec ?: ""
+                if (url.isNotBlank() && !navigationHandle.isErrorPage) {
+                    currentUrl = url
+                }
+                if (navigationHandle.isDownload) {
+                    scheduleInternalDownloadsExport()
+                }
+            }
+
+            override fun primaryMainDocumentElementAvailable() {
+                injectBridgeIfServerHost(wc)
+            }
+
+            override fun didFinishLoadInPrimaryMainFrame(
+                page: Page?,
+                rfhId: GlobalRenderFrameHostId?,
+                url: GURL?,
+                isKnownValid: Boolean,
+                rfhLifecycleState: Int,
+            ) {
+                injectBridgeIfServerHost(wc)
+            }
+
+            override fun didStopLoading(url: GURL?, isKnownValid: Boolean) {
+                progressBar?.visibility = View.GONE
+                val spec = url?.spec ?: wc.visibleUrl?.spec ?: ""
+                if (spec.isNotBlank()) {
+                    currentUrl = spec
+                }
+                if (!isCurrentPageError) {
+                    offlineOverlay?.visibility = View.GONE
+                    injectBridgeIfServerHost(wc)
+                    ChromiumEngineHolder.requestCookieSync(applicationContext)
+                    mainHandler.postDelayed(
+                        {
+                            if (!isFinishing && !isDestroyed) {
+                                ChromiumEngineHolder.requestCookieSync(applicationContext)
+                            }
+                        },
+                        2_000L,
+                    )
+                    verifySessionIfNeeded()
+                    applyPendingNarrowIfReady()
+                }
+            }
+
+            override fun didFailLoad(
+                isInPrimaryMainFrame: Boolean,
+                errorCode: Int,
+                failingUrl: GURL?,
+                rfhLifecycleState: Int,
+            ) {
+                if (!isInPrimaryMainFrame) return
+                // -3 is net::ERR_ABORTED (normal during redirects / SPA cancellations).
+                if (errorCode == -3) return
+                isCurrentPageError = true
+                offlineReasonText?.text = formatChromiumError(errorCode)
+                offlineOverlay?.visibility = View.VISIBLE
+            }
+
+            override fun primaryMainFrameRenderProcessGone(terminationStatus: Int) {
+                if (!wc.isDestroyed) {
+                    wc.navigationController.reload(true)
+                }
+            }
+        }
+
+        injectBridgeIfServerHost(wc)
+    }
+
+    internal fun handleNavigationEvent(wc: WebContents, nav: NavigationHandle) {
+        if (!nav.isInPrimaryMainFrame) return
+        val url = nav.url?.spec ?: return
+        if (url.isBlank()) return
+
+        isCurrentPageError = false
+        val serverUrl = BackgroundSyncPrefs.getSession(applicationContext).serverUrl
+        if (ZulipNavigationPolicy.isZulipAuthUrl(url, serverUrl)) {
+            isChatSessionAuthenticated = false
+        }
+
+        val uri = runCatching { url.toUri() }.getOrNull() ?: return
+        val external = ZulipNavigationPolicy.shouldOpenExternally(
+            targetUri = uri,
+            isRedirect = nav.isRedirect,
+            serverUrl = serverUrl,
+            currentUrl = currentUrl,
+            triggerUrl = null,
+            isChatSessionAuthenticated = isChatSessionAuthenticated,
+        )
+        if (external) {
+            wc.stop()
+            openExternalUri(uri)
+            return
+        }
+        currentUrl = url
+    }
+
+    internal fun injectBridgeIfServerHost(wc: WebContents) {
+        if (wc.isDestroyed) return
+        val serverUrl = BackgroundSyncPrefs.getSession(applicationContext).serverUrl?.trimEnd('/') ?: return
+        val activeSpec = wc.visibleUrl?.spec?.takeIf { it.isNotBlank() }
+            ?: wc.lastCommittedUrl?.spec
+            ?: currentUrl
+            ?: return
+        if (!isSameHostAsServer(activeSpec, serverUrl)) return
+        val script = cachedBridgeScript
+        if (script.isBlank()) return
+
+        val fontSizePx = BackgroundSyncPrefs.getSettings(applicationContext).webFontSizePx
+        val initPrefix =
+            "window.__zulipBridgeInitConfig = { serverUrl: ${JSONObject.quote(serverUrl)}, fontSizePx: $fontSizePx };\n"
+        try {
+            wc.evaluateJavaScriptForTests(initPrefix + script, null)
+        } catch (_: Throwable) {
+        }
+    }
+
+    @SuppressLint("DiscouragedApi")
+    private fun hideShellToolbar(shell: Shell) {
+        val toolbarId = resources.getIdentifier("toolbar", "id", packageName)
+        if (toolbarId != 0) {
+            shell.findViewById<View>(toolbarId)?.visibility = View.GONE
+        }
+    }
+
+    internal fun isSameHostAsServer(url: String?, serverUrl: String?): Boolean {
+        if (url.isNullOrBlank() || serverUrl.isNullOrBlank()) return false
+        val targetHost = runCatching { url.toUri().host }.getOrNull() ?: return false
+        val serverHost = runCatching { serverUrl.toUri().host }.getOrNull() ?: return false
+        return targetHost.equals(serverHost, ignoreCase = true)
+    }
+
+    internal fun activeWebContents(): WebContents? {
+        val wc = shellManager?.activeShell?.webContents ?: observedWebContents
+        return if (wc != null && !wc.isDestroyed) wc else null
+    }
+
+    private fun buildInitialTargetUrl(): String? {
+        val serverUrl = BackgroundSyncPrefs.getSession(applicationContext).serverUrl?.trimEnd('/') ?: return null
+        val hash = pendingNarrowHash
+        return if (hash != null) "$serverUrl/$hash" else "$serverUrl/"
+    }
+
+    private fun loadServerHome() {
+        val target = buildInitialTargetUrl() ?: return
+        val wc = activeWebContents()
+        if (wc != null) {
+            wc.navigationController.loadUrl(LoadUrlParams(target))
+        } else if (isBrowserStarted) {
+            shellManager?.launchShell(target)
+            shellManager?.activeShell?.let { attachToShell(it) }
+        }
+    }
+
+    @Suppress("DEPRECATION")
+    override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
+        super.onActivityResult(requestCode, resultCode, data)
+        intentRequestTracker?.onActivityResult(requestCode, resultCode, data)
+    }
+
+    override fun onSaveInstanceState(outState: Bundle) {
+        super.onSaveInstanceState(outState)
+        intentRequestTracker?.saveInstanceState(outState)
     }
 
     override fun onNewIntent(intent: Intent) {
@@ -415,10 +468,10 @@ class MainActivity : AppCompatActivity(), GeckoRuntimeHolder.BridgeListener {
         val base = serverUrl.trimEnd('/')
         val activeUrl = currentUrl ?: ""
         if (activeUrl.startsWith(base)) {
-            GeckoRuntimeHolder.navigateToHash(hash)
+            ChromiumEngineHolder.navigateToHash(hash)
         } else {
             pendingNarrowHash = hash
-            geckoSession?.loadUri("$base/$hash")
+            activeWebContents()?.navigationController?.loadUrl(LoadUrlParams("$base/$hash"))
         }
     }
 
@@ -426,8 +479,8 @@ class MainActivity : AppCompatActivity(), GeckoRuntimeHolder.BridgeListener {
         super.onStart()
         BackgroundSyncPrefs.setAppInForeground(applicationContext, true)
         ZulipBackgroundScheduler.cancelAlarmOnly(applicationContext)
-        geckoSession?.setActive(true)
-        GeckoRuntimeHolder.requestCookieSync()
+        activeWebContents()?.updateWebContentsVisibility(2) // Visibility.VISIBLE
+        ChromiumEngineHolder.requestCookieSync(applicationContext)
     }
 
     override fun onResume() {
@@ -440,6 +493,196 @@ class MainActivity : AppCompatActivity(), GeckoRuntimeHolder.BridgeListener {
                 AppUpdater.launchApkInstaller(this, pendingFile)
             }
         }
+    }
+
+    override fun onStop() {
+        super.onStop()
+        ChromiumEngineHolder.requestCookieSync(applicationContext)
+        activeWebContents()?.updateWebContentsVisibility(0) // Visibility.HIDDEN
+        BackgroundSyncPrefs.setAppInForeground(applicationContext, false)
+        ZulipBackgroundScheduler.scheduleNext(applicationContext)
+    }
+
+    override fun onDestroy() {
+        ChromiumEngineHolder.setBridgeListener(null)
+        ChromiumEngineHolder.attachWebContents(null)
+        networkCallback?.let { cb ->
+            try {
+                getSystemService(ConnectivityManager::class.java)?.unregisterNetworkCallback(cb)
+            } catch (_: Throwable) {
+            }
+        }
+        networkCallback = null
+        try {
+            webContentsObserver?.observe(null)
+        } catch (_: Throwable) {
+        }
+        webContentsObserver = null
+        observedWebContents = null
+        try {
+            shellManager?.activeShell?.close()
+        } catch (_: Throwable) {
+        }
+        try {
+            shellManager?.destroy()
+        } catch (_: Throwable) {
+        }
+        shellManager = null
+        try {
+            windowAndroid?.destroy()
+        } catch (_: Throwable) {
+        }
+        windowAndroid = null
+        intentRequestTracker = null
+        verifyExecutor.shutdown()
+        super.onDestroy()
+    }
+
+    internal inner class ZulipNativeBridge {
+        private fun isTrustedOrigin(): Boolean {
+            val serverUrl = BackgroundSyncPrefs.getSession(applicationContext).serverUrl ?: return false
+            val activeUrl = activeWebContents()?.visibleUrl?.spec?.takeIf { it.isNotBlank() }
+                ?: activeWebContents()?.lastCommittedUrl?.spec
+                ?: currentUrl
+            return isSameHostAsServer(activeUrl, serverUrl)
+        }
+
+        @JavascriptInterface
+        fun onPageMeta(url: String?, csrf: String?, isChatUi: Boolean) {
+            mainHandler.post {
+                if (isFinishing || isDestroyed || !isTrustedOrigin()) return@post
+                onBridgePageMeta(url ?: "", csrf ?: "", isChatUi)
+            }
+        }
+
+        @JavascriptInterface
+        fun onMessagesRead(messagesJson: String?) {
+            if (messagesJson.isNullOrBlank()) return
+            mainHandler.post {
+                if (isFinishing || isDestroyed || !isTrustedOrigin()) return@post
+                onBridgeMessagesRead(messagesJson)
+            }
+        }
+
+        @JavascriptInterface
+        fun onWebFontSizeChanged(fontSizePx: Int) {
+            if (fontSizePx !in 12..24) return
+            mainHandler.post {
+                if (isFinishing || isDestroyed || !isTrustedOrigin()) return@post
+                val current = BackgroundSyncPrefs.getSettings(applicationContext)
+                if (current.webFontSizePx != fontSizePx) {
+                    BackgroundSyncPrefs.saveSettings(
+                        applicationContext,
+                        current.copy(webFontSizePx = fontSizePx),
+                    )
+                }
+            }
+        }
+
+        @JavascriptInterface
+        fun openSettings() {
+            mainHandler.post {
+                if (isFinishing || isDestroyed || !isTrustedOrigin()) return@post
+                onBridgeOpenSettings()
+            }
+        }
+
+        @JavascriptInterface
+        fun onLinkClicked(url: String?, isDownload: Boolean) {
+            if (url.isNullOrBlank()) return
+            mainHandler.post {
+                if (isFinishing || isDestroyed || !isTrustedOrigin()) return@post
+                if (isDownload) {
+                    onBridgeDownloadUrl(url)
+                } else {
+                    onBridgeOpenExternalUrl(url)
+                }
+            }
+        }
+
+        @JavascriptInterface
+        fun onWindowOpen(url: String?) {
+            if (url.isNullOrBlank()) return
+            mainHandler.post {
+                if (isFinishing || isDestroyed || !isTrustedOrigin()) return@post
+                val parsed = runCatching { url.toUri() }.getOrNull() ?: return@post
+                val serverUrl = BackgroundSyncPrefs.getSession(applicationContext).serverUrl
+                val external = ZulipNavigationPolicy.shouldOpenExternally(
+                    targetUri = parsed,
+                    isRedirect = false,
+                    serverUrl = serverUrl,
+                    currentUrl = currentUrl,
+                    triggerUrl = currentUrl,
+                    isChatSessionAuthenticated = isChatSessionAuthenticated,
+                )
+                if (external) {
+                    openExternalUri(parsed)
+                } else {
+                    activeWebContents()?.navigationController?.loadUrl(LoadUrlParams(url))
+                }
+            }
+        }
+    }
+
+    override fun onBridgePageMeta(url: String, csrfToken: String, isChatUi: Boolean) {
+        val appCtx = applicationContext
+        if (csrfToken.isNotBlank()) {
+            BackgroundSyncPrefs.updateCsrfAndUser(appCtx, csrfToken = csrfToken)
+        }
+        if (isChatUi) {
+            isChatSessionAuthenticated = true
+            maybeAskNotificationPermission()
+            ZulipBackgroundScheduler.scheduleNext(appCtx)
+            applyPendingNarrowIfReady()
+        }
+        ChromiumEngineHolder.requestCookieSync(appCtx)
+        verifySessionIfNeeded()
+    }
+
+    override fun onBridgeCookiesUpdated(serverUrl: String, cookieHeader: String, csrfCookie: String) {
+        if (ZulipSessionApiClient.hasSessionCookie(cookieHeader)) {
+            verifySessionIfNeeded()
+        } else {
+            isChatSessionAuthenticated = false
+        }
+    }
+
+    override fun onBridgeMessagesRead(messagesJson: String) {
+        val appCtx = applicationContext
+        val session = BackgroundSyncPrefs.getSession(appCtx)
+        val serverUrl = session.serverUrl ?: return
+        val userId = session.userId
+        if (userId <= 0) return
+
+        try {
+            val arr = JSONArray(messagesJson)
+            val ids = mutableSetOf<Int>()
+            for (i in 0 until arr.length()) {
+                ids.add(arr.getInt(i))
+            }
+            if (ids.isNotEmpty()) {
+                NativeNotificationRenderer(appCtx).removeReadNotifications(
+                    realmUrl = serverUrl,
+                    userId = userId,
+                    readMessageIds = ids,
+                    readAll = false,
+                )
+            }
+        } catch (_: Exception) {
+        }
+    }
+
+    override fun onBridgeOpenSettings() {
+        settingsLauncher.launch(Intent(this, SettingsActivity::class.java))
+    }
+
+    override fun onBridgeOpenExternalUrl(url: String) {
+        val uri = runCatching { url.toUri() }.getOrNull() ?: return
+        openExternalUri(uri)
+    }
+
+    override fun onBridgeDownloadUrl(url: String) {
+        enqueueAuthenticatedDownload(url, "", "")
     }
 
     internal fun maybeCheckForAppUpdateInBackground() {
@@ -486,110 +729,6 @@ class MainActivity : AppCompatActivity(), GeckoRuntimeHolder.BridgeListener {
         }
     }
 
-    override fun onStop() {
-        super.onStop()
-        GeckoRuntimeHolder.requestCookieSync()
-        geckoSession?.setActive(false)
-        BackgroundSyncPrefs.setAppInForeground(applicationContext, false)
-        ZulipBackgroundScheduler.scheduleNext(applicationContext)
-    }
-
-    override fun dispatchTouchEvent(ev: MotionEvent): Boolean {
-        when (ev.actionMasked) {
-            MotionEvent.ACTION_DOWN,
-            MotionEvent.ACTION_MOVE,
-            MotionEvent.ACTION_UP,
-            MotionEvent.ACTION_CANCEL,
-            -> vsyncKeepAliveView?.boost(2500L)
-        }
-        return super.dispatchTouchEvent(ev)
-    }
-
-    override fun onDestroy() {
-        GeckoRuntimeHolder.setBridgeListener(null)
-        networkCallback?.let { cb ->
-            try {
-                getSystemService(ConnectivityManager::class.java)?.unregisterNetworkCallback(cb)
-            } catch (_: Throwable) {
-            }
-        }
-        networkCallback = null
-        pendingFileResult?.let { res ->
-            pendingFilePrompt?.let { prompt ->
-                try {
-                    res.complete(prompt.dismiss())
-                } catch (_: Throwable) {
-                }
-            }
-        }
-        pendingFilePrompt = null
-        pendingFileResult = null
-        try {
-            geckoView?.releaseSession()
-        } catch (_: Throwable) {
-        }
-        try {
-            geckoSession?.close()
-        } catch (_: Throwable) {
-        }
-        geckoSession = null
-        geckoView = null
-        verifyExecutor.shutdown()
-        super.onDestroy()
-    }
-
-    override fun onBridgePageMeta(url: String, csrfToken: String, isChatUi: Boolean) {
-        val appCtx = applicationContext
-        if (csrfToken.isNotBlank()) {
-            BackgroundSyncPrefs.updateCsrfAndUser(appCtx, csrfToken = csrfToken)
-        }
-        if (isChatUi) {
-            isChatSessionAuthenticated = true
-            maybeAskNotificationPermission()
-            ZulipBackgroundScheduler.scheduleNext(appCtx)
-            applyPendingNarrowIfReady()
-        }
-        verifySessionIfNeeded()
-    }
-
-    override fun onBridgeCookiesUpdated(serverUrl: String, cookieHeader: String, csrfCookie: String) {
-        if (ZulipSessionApiClient.hasSessionCookie(cookieHeader)) {
-            verifySessionIfNeeded()
-        } else {
-            isChatSessionAuthenticated = false
-        }
-    }
-
-    override fun onBridgeMessagesRead(messagesJson: String) {
-        val appCtx = applicationContext
-        val session = BackgroundSyncPrefs.getSession(appCtx)
-        val serverUrl = session.serverUrl ?: return
-        val userId = session.userId
-        if (userId <= 0) return
-
-        try {
-            val arr = JSONArray(messagesJson)
-            val ids = mutableSetOf<Int>()
-            for (i in 0 until arr.length()) {
-                ids.add(arr.getInt(i))
-            }
-            if (ids.isNotEmpty()) {
-                NativeNotificationRenderer(appCtx).removeReadNotifications(
-                    realmUrl = serverUrl,
-                    userId = userId,
-                    readMessageIds = ids,
-                    readAll = false,
-                )
-            }
-        } catch (_: Exception) {
-            // Ignore malformed payloads.
-        }
-    }
-
-    override fun onBridgeOpenSettings() {
-        settingsLauncher.launch(Intent(this, SettingsActivity::class.java))
-    }
-
     internal fun verifySessionIfNeeded() {
         if (isVerifyingSession) return
         val appCtx = applicationContext
@@ -630,16 +769,49 @@ class MainActivity : AppCompatActivity(), GeckoRuntimeHolder.BridgeListener {
         val activeUrl = currentUrl ?: ""
         if (isChatSessionAuthenticated && activeUrl.startsWith(serverUrl)) {
             pendingNarrowHash = null
-            GeckoRuntimeHolder.navigateToHash(hash)
+            ChromiumEngineHolder.navigateToHash(hash)
         }
     }
 
-    private fun loadServerHome() {
-        val gs = geckoSession ?: return
-        val serverUrl = BackgroundSyncPrefs.getSession(applicationContext).serverUrl?.trimEnd('/') ?: return
-        val hash = pendingNarrowHash
-        val target = if (hash != null) "$serverUrl/$hash" else "$serverUrl/"
-        gs.loadUri(target)
+    internal fun scheduleInternalDownloadsExport() {
+        mainHandler.postDelayed(
+            {
+                verifyExecutor.execute {
+                    exportCompletedInternalDownloads()
+                }
+            },
+            1_500L,
+        )
+    }
+
+    private fun exportCompletedInternalDownloads() {
+        val dir = ChromiumCookieHelper.downloadsDir(applicationContext)
+        if (!dir.isDirectory) return
+        val files = dir.listFiles()?.filter {
+            it.isFile && !it.name.endsWith(".crdownload") && !it.name.startsWith(".")
+        }.orEmpty()
+        for (file in files) {
+            try {
+                val values = ContentValues().apply {
+                    put(MediaStore.Downloads.DISPLAY_NAME, file.name)
+                    put(MediaStore.Downloads.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS)
+                }
+                val uri = contentResolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)
+                if (uri != null) {
+                    contentResolver.openOutputStream(uri)?.use { out ->
+                        file.inputStream().use { input -> input.copyTo(out) }
+                    }
+                    val savedName = file.name
+                    file.delete()
+                    runOnUiThread {
+                        if (!isFinishing && !isDestroyed) {
+                            Toast.makeText(this, "Сохранено в Загрузки: $savedName", Toast.LENGTH_SHORT).show()
+                        }
+                    }
+                }
+            } catch (_: Throwable) {
+            }
+        }
     }
 
     private fun extractNarrowHash(intent: Intent?): String? {
@@ -653,12 +825,14 @@ class MainActivity : AppCompatActivity(), GeckoRuntimeHolder.BridgeListener {
         return null
     }
 
-    internal fun formatLoadError(error: WebRequestError): String {
-        return when (error.category) {
-            WebRequestError.ERROR_CATEGORY_SECURITY -> "Ошибка защищённого соединения (TLS/SSL)"
-            WebRequestError.ERROR_CATEGORY_NETWORK -> "Не удалось подключиться к серверу"
-            WebRequestError.ERROR_CATEGORY_PROXY -> "Ошибка прокси-подключения"
-            else -> "Не удалось загрузить страницу (код ${error.code})"
+    internal fun formatChromiumError(errorCode: Int): String {
+        return when (errorCode) {
+            -106 -> "Нет подключения к интернету"
+            -105 -> "Не удалось найти адрес сервера (DNS)"
+            -102, -104, -109 -> "Сервер не отвечает"
+            -118 -> "Превышено время ожидания ответа сервера"
+            -200, -201, -202, -207 -> "Ошибка защищённого соединения (TLS/SSL)"
+            else -> "Не удалось загрузить страницу (код $errorCode)"
         }
     }
 
@@ -704,22 +878,23 @@ class MainActivity : AppCompatActivity(), GeckoRuntimeHolder.BridgeListener {
                         finish()
                         return
                     }
-                    val gs = geckoSession
-                    if (gs == null) {
+                    val wc = activeWebContents()
+                    if (wc == null) {
                         isEnabled = false
                         onBackPressedDispatcher.onBackPressed()
                         return
                     }
-                    GeckoRuntimeHolder.handleSpaBack { action ->
+                    ChromiumEngineHolder.handleSpaBack { action ->
                         if (isFinishing || isDestroyed) return@handleSpaBack
                         when (action) {
-                            GeckoRuntimeHolder.SpaBackAction.HANDLED -> Unit
-                            GeckoRuntimeHolder.SpaBackAction.EXIT_APP -> {
+                            ChromiumEngineHolder.SpaBackAction.HANDLED -> Unit
+                            ChromiumEngineHolder.SpaBackAction.EXIT_APP -> {
                                 moveTaskToBack(true)
                             }
-                            GeckoRuntimeHolder.SpaBackAction.FALLBACK_BROWSER_BACK -> {
-                                if (canGoBack) {
-                                    gs.goBack()
+                            ChromiumEngineHolder.SpaBackAction.FALLBACK_BROWSER_BACK -> {
+                                val nav = wc.navigationController
+                                if (nav.canGoBack()) {
+                                    nav.goBack()
                                 } else {
                                     moveTaskToBack(true)
                                 }
@@ -736,9 +911,13 @@ class MainActivity : AppCompatActivity(), GeckoRuntimeHolder.BridgeListener {
         val cb = object : ConnectivityManager.NetworkCallback() {
             override fun onAvailable(network: Network) {
                 runOnUiThread {
-                    if (offlineOverlay?.isVisible == true && geckoSession != null) {
-                        offlineOverlay?.visibility = View.GONE
-                        geckoSession?.reload()
+                    if (offlineOverlay?.isVisible == true) {
+                        val wc = activeWebContents()
+                        if (wc != null) {
+                            isCurrentPageError = false
+                            offlineOverlay?.visibility = View.GONE
+                            wc.navigationController.reload(true)
+                        }
                     }
                 }
             }
@@ -777,12 +956,13 @@ class MainActivity : AppCompatActivity(), GeckoRuntimeHolder.BridgeListener {
         val retryBtn = Button(this).apply {
             text = "Повторить"
             setOnClickListener {
-                val gs = geckoSession
-                if (gs == null) {
+                val wc = activeWebContents()
+                if (wc == null) {
                     recreate()
                 } else {
+                    isCurrentPageError = false
                     offlineOverlay?.visibility = View.GONE
-                    gs.reload()
+                    wc.navigationController.reload(true)
                 }
             }
         }
@@ -835,13 +1015,12 @@ class MainActivity : AppCompatActivity(), GeckoRuntimeHolder.BridgeListener {
                     window.attributes = attrs
                 }
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-                    geckoView?.let { gv ->
-                        applySurfaceFrameRateRecursive(gv, bestMode.refreshRate)
+                    shellManager?.let { sm ->
+                        applySurfaceFrameRateRecursive(sm, bestMode.refreshRate)
                     }
                 }
             }
         } catch (_: Throwable) {
-            // Best-effort high refresh rate hint.
         }
     }
 
@@ -904,28 +1083,6 @@ class MainActivity : AppCompatActivity(), GeckoRuntimeHolder.BridgeListener {
                 Surface.FRAME_RATE_COMPATIBILITY_DEFAULT,
                 Surface.CHANGE_FRAME_RATE_ONLY_IF_SEAMLESS,
             )
-        }
-    }
-
-    internal class VsyncKeepAliveView(context: Context) : View(context) {
-        private var activeUntilUptimeMs: Long = 0L
-        private var pulsing: Boolean = false
-
-        fun boost(durationMs: Long) {
-            activeUntilUptimeMs = SystemClock.uptimeMillis() + durationMs
-            if (!pulsing) {
-                pulsing = true
-                postInvalidateOnAnimation()
-            }
-        }
-
-        override fun onDraw(canvas: Canvas) {
-            if (SystemClock.uptimeMillis() < activeUntilUptimeMs) {
-                canvas.drawColor(0x01000000)
-                postInvalidateOnAnimation()
-            } else {
-                pulsing = false
-            }
         }
     }
 }

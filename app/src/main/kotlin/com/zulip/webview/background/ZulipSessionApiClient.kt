@@ -1,6 +1,7 @@
 package com.zulip.webview.background
 
 import android.content.Context
+import com.zulip.webview.ChromiumCookieHelper
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.ByteArrayOutputStream
@@ -70,7 +71,7 @@ class ZulipSessionApiClient(private val context: Context) {
     companion object {
         private const val CONNECT_TIMEOUT_MS = 8_000
         private const val READ_TIMEOUT_MS = 10_000
-        private const val USER_AGENT = "ZulipWebAndroid/1.1.0 (Android; GeckoView)"
+        private const val USER_AGENT = "ZulipWebAndroid/1.3.0 (Android; Chromium/160)"
 
         private val CSRF_INPUT_REGEX_1 = Regex(
             """<input[^>]*name=["']csrfmiddlewaretoken["'][^>]*value=["']([^"']+)["']""",
@@ -106,7 +107,17 @@ class ZulipSessionApiClient(private val context: Context) {
     }
 
     fun getWebViewCookieHeader(serverUrl: String): String? {
-        return BackgroundSyncPrefs.getCookieHeader(context)
+        val stored = BackgroundSyncPrefs.getCookieHeader(context)
+        if (hasSessionCookie(stored)) return stored
+        val fromSqlite = ChromiumCookieHelper.readCookiesFromSqlite(context, serverUrl)
+        if (fromSqlite != null && hasSessionCookie(fromSqlite.cookieHeader)) {
+            BackgroundSyncPrefs.setCookieHeader(context, fromSqlite.cookieHeader)
+            if (fromSqlite.csrfCookie.isNotBlank()) {
+                BackgroundSyncPrefs.updateCsrfAndUser(context, csrfToken = fromSqlite.csrfCookie)
+            }
+            return fromSqlite.cookieHeader
+        }
+        return stored
     }
 
     fun fetchServerSettings(serverUrl: String): ServerSettingsInfo? {

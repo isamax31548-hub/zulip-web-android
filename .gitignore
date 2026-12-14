@@ -1,4 +1,5 @@
 .gradle/
+.chromium-cache/
 build/
 app/build/
 local.properties

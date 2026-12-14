@@ -25,12 +25,30 @@ android {
 
     defaultConfig {
         applicationId = "com.zulipmobile.webview"
-        minSdk = 26
+        minSdk = 29
         targetSdk = 35
-        versionCode = 9
-        versionName = "1.2.3"
+        versionCode = 10
+        versionName = "1.3.0"
         ndk {
             abiFilters += "arm64-v8a"
+        }
+    }
+
+    sourceSets {
+        getByName("main") {
+            res.directories.add("build/chromium-engine/res")
+            assets.directories.add("build/chromium-engine/assets")
+            jniLibs.directories.add("build/chromium-engine/jniLibs")
+        }
+    }
+
+    androidResources {
+        noCompress += listOf("pak", "dat", "bin")
+    }
+
+    packaging {
+        jniLibs {
+            useLegacyPackaging = true
         }
     }
 
@@ -84,6 +102,7 @@ android {
     lint {
         checkAllWarnings = true
         warningsAsErrors = true
+        lintConfig = file("lint.xml")
         disable += "AndroidGradlePluginVersion"
         disable += "GradleDependency"
         disable += "OldTargetApi"
@@ -102,12 +121,54 @@ tasks.withType<org.jetbrains.kotlin.gradle.tasks.KotlinJvmCompile>().configureEa
     compilerOptions.allWarningsAsErrors = name.contains("Release")
 }
 
+val prepareChromiumEngine by tasks.registering(Exec::class) {
+    workingDir = rootProject.projectDir
+    commandLine("python3", "scripts/prepare-chromium-engine.py")
+}
+
+tasks.named("preBuild") {
+    dependsOn(prepareChromiumEngine)
+}
+
+val injectChromiumDexDebug by tasks.registering(Exec::class) {
+    workingDir = rootProject.projectDir
+    commandLine(
+        "python3",
+        "scripts/merge_chromium_dex.py",
+        "--apk",
+        layout.buildDirectory.file("outputs/apk/debug/app-debug.apk").get().asFile.absolutePath,
+        "--variant",
+        "debug",
+    )
+}
+
+val injectChromiumDexRelease by tasks.registering(Exec::class) {
+    workingDir = rootProject.projectDir
+    commandLine(
+        "python3",
+        "scripts/merge_chromium_dex.py",
+        "--apk",
+        layout.buildDirectory.file("outputs/apk/release/app-release.apk").get().asFile.absolutePath,
+        "--variant",
+        "release",
+    )
+}
+
+tasks.matching { it.name == "assembleDebug" }.configureEach {
+    finalizedBy(injectChromiumDexDebug)
+}
+
+tasks.matching { it.name == "assembleRelease" }.configureEach {
+    finalizedBy(injectChromiumDexRelease)
+}
+
 dependencies {
     implementation("androidx.core:core-ktx:1.17.0")
     implementation("androidx.appcompat:appcompat:1.7.0")
     implementation("androidx.activity:activity-ktx:1.10.1")
     implementation("androidx.work:work-runtime-ktx:2.10.0")
-    implementation("org.mozilla.geckoview:geckoview-arm64-v8a:150.0.20260511200624")
+    compileOnly(files(layout.buildDirectory.file("chromium-engine/chromium-api-stubs.jar")))
+    testImplementation(files(layout.buildDirectory.file("chromium-engine/chromium-api-stubs.jar")))
     testImplementation("junit:junit:4.13.2")
     testImplementation("org.json:json:20240303")
     testImplementation("org.robolectric:robolectric:4.14.1")

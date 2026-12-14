@@ -39,7 +39,7 @@ SHA256="$(shasum -a 256 "$APK_ASSET" | awk '{print $1}')"
 
 if ! gh repo view "$REPO_SLUG" >/dev/null 2>&1; then
   echo "Создаю публичный репозиторий $REPO_SLUG на GitHub..."
-  gh repo create "$REPO_SLUG" --public --source="$ROOT_DIR" --remote=origin --description "Zulip Web Android client (GeckoView, push-free background notifications, auto-update)"
+  gh repo create "$REPO_SLUG" --public --source="$ROOT_DIR" --remote=origin --description "Zulip Web Android client (Chromium 160 Blink, push-free background notifications, auto-update)"
 elif ! git remote get-url origin >/dev/null 2>&1; then
   git remote add origin "https://github.com/${REPO_SLUG}.git"
 fi

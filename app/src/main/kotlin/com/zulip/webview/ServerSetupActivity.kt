@@ -156,7 +156,8 @@ class ServerSetupActivity : AppCompatActivity() {
 
     private fun saveAndLaunchMain(serverUrl: String, realmName: String?, featureLevel: Int) {
         BackgroundSyncPrefs.setServerConfig(applicationContext, serverUrl, realmName, featureLevel)
-        GeckoRuntimeHolder.pushServerUrl(serverUrl)
+        ChromiumEngineHolder.clearCookiesForServerChange(applicationContext)
+        ChromiumEngineHolder.pushServerUrl(serverUrl)
         AccountSyncStateStore(applicationContext).save(null)
         NativeNotificationRenderer(applicationContext).removeAllNotifications()
         ZulipBackgroundScheduler.cancelAll(applicationContext)

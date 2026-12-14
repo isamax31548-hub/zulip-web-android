@@ -1,8 +1,17 @@
 "use strict";
 
 (function () {
-  if (window.__zulipAndroidGeckoBridgeInstalled) return;
-  window.__zulipAndroidGeckoBridgeInstalled = true;
+  const cfg = window.__zulipBridgeInitConfig || {};
+  if (window.__zulipChromiumBridgeInstalled) {
+    if (typeof cfg.fontSizePx === "number" && window.__zulipApplyFontSize) {
+      window.__zulipApplyFontSize(cfg.fontSizePx);
+    }
+    if (window.__zulipReportMeta) {
+      window.__zulipReportMeta();
+    }
+    return;
+  }
+  window.__zulipChromiumBridgeInstalled = true;
 
   const OVERLAY_CATEGORIES = new Set([
     "streams",
@@ -21,20 +30,14 @@
     "user",
   ]);
 
-  let targetFontSizePx = 16;
+  let configuredServerUrl = String(cfg.serverUrl || "").replace(/\/+$/, "");
+  let targetFontSizePx = typeof cfg.fontSizePx === "number" ? cfg.fontSizePx : 16;
   let applyingFont = false;
   const mainViewStack = [];
 
-  // Scroll performance & zero-leak coalescing state (active only in Zulip chat UI).
-  let chatUiActive = false;
-  let lastChatUiCheckMs = 0;
-  let isTouching = false;
-  let lastScrollEventMs = 0;
-  let lastEdgeCheckMs = 0;
-  let cachedAtBottomEdge = false;
-  let pendingScrollSync = false;
-  let scrollSettleTimer = null;
-  let dispatchingSyntheticScroll = false;
+  function nativeBridge() {
+    return window.ZulipNative || null;
+  }
 
   function getHashCategory(hash) {
     return String(hash || "")
@@ -79,61 +82,25 @@
     return el.offsetWidth > 0 || el.offsetHeight > 0 || el.getClientRects().length > 0;
   }
 
-  function ensurePerfStyle() {
-    if (document.getElementById("zulip-android-perf-style")) return;
-    const parent = document.head || document.documentElement;
-    if (!parent) return;
-    const style = document.createElement("style");
-    style.id = "zulip-android-perf-style";
-    style.textContent = `
-      .message_header,
-      .recipient_row_date,
-      #floating_recipient_bar,
-      #scroll-to-bottom-button-container,
-      .message-feed-loading-banner {
-        overflow-anchor: none !important;
-      }
-      /* Keep WebRender PictureCache strictly within 5 slices (<= MAX_CACHE_SLICES 16)
-         with ZERO mid-scroll DOM/class/spatial-tree mutations: only the single active
-         .sticky_header (updated by Zulip after scroll settles) uses position: sticky. */
-      #message-lists-container .message_header:not(.sticky_header) {
-        position: relative !important;
-        box-shadow: none !important;
-      }
-      @media (hover: none) and (pointer: coarse) {
-        .message_header .recipient_bar_controls,
-        .messagebox .message_control_button,
-        .reveal-hidden-message {
-          transition: none !important;
-        }
-        #scroll-to-bottom-button,
-        .copy_message {
-          backdrop-filter: none !important;
-        }
-      }
-    `;
-    parent.appendChild(style);
-  }
-
-  function activateChatUiOptimizations() {
-    if (chatUiActive) return;
-    chatUiActive = true;
-    ensurePerfStyle();
-  }
-
   function applyFontSize(px) {
-    targetFontSizePx = px;
-    if (px < 12 || px > 24) return;
+    targetFontSizePx = Number(px || 0);
     const root = document.documentElement;
     if (!root) return;
 
-    const currentPx = root.style.getPropertyValue("--base-font-size-px").trim();
-    const expectedPx = `${px}px`;
     applyingFont = true;
     try {
+      if (targetFontSizePx === 0) {
+        root.style.removeProperty("--base-font-size-px");
+        root.style.removeProperty("--markdown-interelement-space-px");
+        root.style.removeProperty("--markdown-interelement-doubled-space-px");
+        return;
+      }
+      if (targetFontSizePx < 12 || targetFontSizePx > 24) return;
+      const currentPx = root.style.getPropertyValue("--base-font-size-px").trim();
+      const expectedPx = `${targetFontSizePx}px`;
       const rawLineHeight = window.getComputedStyle(root).getPropertyValue("--base-line-height-unitless").trim();
       const lineHeightUnitless = parseFloat(rawLineHeight) || 1.4;
-      const spacePx = lineHeightUnitless * px * 0.3;
+      const spacePx = lineHeightUnitless * targetFontSizePx * 0.3;
       root.style.setProperty("--base-font-size-px", expectedPx);
       root.style.setProperty("--markdown-interelement-space-px", `${spacePx}px`);
       root.style.setProperty("--markdown-interelement-doubled-space-px", `${spacePx * 2}px`);
@@ -148,24 +115,12 @@
   function reportMeta() {
     try {
       const chatUi = isChatUi();
-      if (chatUi) {
-        activateChatUiOptimizations();
-      }
       const csrfEl = document.querySelector('input[name="csrfmiddlewaretoken"]');
       const csrf = csrfEl ? (csrfEl.value || "") : "";
-      browser.runtime
-        .sendMessage({
-          type: "pageMeta",
-          url: window.location.href,
-          csrf,
-          isChatUi: chatUi,
-        })
-        .then((res) => {
-          if (res && typeof res.fontSizePx === "number") {
-            applyFontSize(res.fontSizePx);
-          }
-        })
-        .catch(() => {});
+      const bridge = nativeBridge();
+      if (bridge && typeof bridge.onPageMeta === "function") {
+        bridge.onPageMeta(String(window.location.href || ""), String(csrf), Boolean(chatUi));
+      }
     } catch (e) {}
   }
 
@@ -186,7 +141,10 @@
         a.addEventListener("click", (ev) => {
           ev.preventDefault();
           ev.stopPropagation();
-          browser.runtime.sendMessage({ type: "openSettings" });
+          const bridge = nativeBridge();
+          if (bridge && typeof bridge.openSettings === "function") {
+            bridge.openSettings();
+          }
         });
         li.appendChild(a);
         list.appendChild(li);
@@ -194,100 +152,93 @@
     } catch (e) {}
   }
 
-  function flushSyntheticScroll() {
-    if (!pendingScrollSync || !chatUiActive || isTouching) return;
-    pendingScrollSync = false;
-    requestAnimationFrame(() => {
-      if (isTouching) {
-        pendingScrollSync = true;
+  function inspectApiPayload(method, url, body) {
+    try {
+      const m = String(method || "GET").toUpperCase();
+      const u = String(url || "");
+      if (u.indexOf("/json/messages/flags") === -1 && u.indexOf("/json/settings") === -1) {
         return;
       }
-      dispatchingSyntheticScroll = true;
-      try {
-        document.dispatchEvent(new Event("scroll", { bubbles: false, cancelable: false }));
-      } finally {
-        dispatchingSyntheticScroll = false;
-      }
-    });
-  }
 
-  function scheduleScrollSettle(delayMs) {
-    if (scrollSettleTimer !== null) {
-      clearTimeout(scrollSettleTimer);
-    }
-    scrollSettleTimer = setTimeout(() => {
-      scrollSettleTimer = null;
-      if (isTouching) {
-        return;
+      let params = null;
+      if (typeof body === "string") {
+        params = new URLSearchParams(body);
+      } else if (body instanceof URLSearchParams) {
+        params = body;
+      } else if (typeof FormData !== "undefined" && body instanceof FormData) {
+        params = body;
       }
-      const elapsed = performance.now() - lastScrollEventMs;
-      if (elapsed < 170) {
-        scheduleScrollSettle(180 - elapsed);
-        return;
-      }
-      flushSyntheticScroll();
-    }, delayMs);
-  }
+      if (!params) return;
 
-  function onWindowScrollCapture(ev) {
-    if (dispatchingSyntheticScroll) return;
-    if (ev.target !== document) return;
-
-    const now = performance.now();
-    if (!chatUiActive) {
-      if (now - lastChatUiCheckMs > 400) {
-        lastChatUiCheckMs = now;
-        if (isChatUi()) {
-          activateChatUiOptimizations();
+      if (m === "POST" && u.indexOf("/json/messages/flags") !== -1) {
+        const op = params.get("op");
+        const flag = params.get("flag");
+        const messages = params.get("messages");
+        if (op === "add" && flag === "read" && messages) {
+          const bridge = nativeBridge();
+          if (bridge && typeof bridge.onMessagesRead === "function") {
+            bridge.onMessagesRead(String(messages));
+          }
+        }
+      } else if ((m === "PATCH" || m === "POST") && u.indexOf("/json/settings") !== -1) {
+        const rawPx = params.get("web_font_size_px");
+        if (rawPx != null) {
+          const px = parseInt(String(rawPx), 10);
+          if (px >= 12 && px <= 24) {
+            applyFontSize(px);
+            const bridge = nativeBridge();
+            if (bridge && typeof bridge.onWebFontSizeChanged === "function") {
+              bridge.onWebFontSizeChanged(px);
+            }
+          }
         }
       }
-      if (!chatUiActive) return;
-    }
+    } catch (e) {}
+  }
 
-    lastScrollEventMs = now;
-    const y = window.scrollY;
-
-    // Pass immediately only at hard top/bottom document boundaries (velocity == 0)
-    // so infinite-scroll history fetches trigger without delay.
-    if (y <= 2) {
-      pendingScrollSync = false;
-      if (scrollSettleTimer !== null) {
-        clearTimeout(scrollSettleTimer);
-        scrollSettleTimer = null;
+  function installNetworkHooks() {
+    try {
+      if (typeof window.fetch === "function" && !window.fetch.__zulipHooked) {
+        const origFetch = window.fetch.bind(window);
+        const wrappedFetch = function (input, init) {
+          try {
+            const url = typeof input === "string" ? input : (input && input.url) || "";
+            const method = (init && init.method) || (input && input.method) || "GET";
+            if (init && init.body) {
+              inspectApiPayload(method, url, init.body);
+            }
+          } catch (e) {}
+          return origFetch(input, init);
+        };
+        wrappedFetch.__zulipHooked = true;
+        window.fetch = wrappedFetch;
       }
-      return;
-    }
 
-    if (cachedAtBottomEdge || (now - lastEdgeCheckMs) > 250) {
-      lastEdgeCheckMs = now;
-      const root = document.documentElement;
-      cachedAtBottomEdge = root ? (window.innerHeight + y >= root.scrollHeight - 4) : false;
-    }
-
-    if (cachedAtBottomEdge) {
-      pendingScrollSync = false;
-      if (scrollSettleTimer !== null) {
-        clearTimeout(scrollSettleTimer);
-        scrollSettleTimer = null;
+      if (typeof XMLHttpRequest !== "undefined" && !XMLHttpRequest.prototype.__zulipHooked) {
+        const origOpen = XMLHttpRequest.prototype.open;
+        const origSend = XMLHttpRequest.prototype.send;
+        XMLHttpRequest.prototype.open = function (method, url) {
+          this.__zulipMethod = method;
+          this.__zulipUrl = url;
+          return origOpen.apply(this, arguments);
+        };
+        XMLHttpRequest.prototype.send = function (body) {
+          if (body != null && this.__zulipUrl) {
+            inspectApiPayload(this.__zulipMethod, this.__zulipUrl, body);
+          }
+          return origSend.apply(this, arguments);
+        };
+        XMLHttpRequest.prototype.__zulipHooked = true;
       }
-      return;
-    }
-
-    // Suppress ALL intermediate scroll events while touching or coasting at any speed.
-    // Zulip receives ONE clean synthetic scroll event 180ms after motion completely stops.
-    ev.stopImmediatePropagation();
-    pendingScrollSync = true;
-    if (!isTouching) {
-      scheduleScrollSettle(180);
-    }
+    } catch (e) {}
   }
 
   function handleSpaBack() {
     if (!isChatUi()) {
-      return { action: "fallback_browser_back" };
+      return "fallback_browser_back";
     }
 
-    // 1. Close transient modals, popovers, lightboxes, or native dialogs (exclude hover tooltips).
+    // 1. Close transient modals, popovers, lightboxes, or native dialogs.
     const transient = document.querySelector(
       ".micromodal.modal--open, .modal.in, .modal.show, #lightbox_overlay.show, .popover.show, dialog[open]",
     );
@@ -300,7 +251,7 @@
           bubbles: true,
         }),
       );
-      return { action: "handled" };
+      return "handled";
     }
 
     // 2. Close active full-screen overlay (or step back from its mobile right sub-panel first).
@@ -311,13 +262,13 @@
       );
       if (isVisible(settingsChevron)) {
         settingsChevron.click();
-        return { action: "handled" };
+        return "handled";
       }
       if (openOverlay && openOverlay.querySelector(".right.show")) {
         const subChevron = openOverlay.querySelector(".fa-chevron-left");
         if (isVisible(subChevron)) {
           subChevron.click();
-          return { action: "handled" };
+          return "handled";
         }
       }
       const exitBtn =
@@ -335,7 +286,7 @@
           }),
         );
       }
-      return { action: "handled" };
+      return "handled";
     }
 
     // 3. Close mobile drawers / open compose box / focused search.
@@ -344,7 +295,7 @@
       const toggle = document.querySelector("#userlist-toggle-button");
       if (toggle) {
         toggle.click();
-        return { action: "handled" };
+        return "handled";
       }
     }
 
@@ -355,7 +306,7 @@
         document.querySelector(".left-sidebar-toggle-button");
       if (toggle) {
         toggle.click();
-        return { action: "handled" };
+        return "handled";
       }
     }
 
@@ -363,13 +314,13 @@
     const composeBox = document.querySelector("#compose-textarea");
     if (isVisible(composeClose) && isVisible(composeBox)) {
       composeClose.click();
-      return { action: "handled" };
+      return "handled";
     }
 
     const searchExit = document.querySelector("#search_exit");
     if (document.activeElement && document.activeElement.id === "search_query" && isVisible(searchExit)) {
       searchExit.click();
-      return { action: "handled" };
+      return "handled";
     }
 
     // 4. Navigate back exclusively across non-overlay main views (never back into closed #settings).
@@ -390,7 +341,7 @@
       } else {
         window.location.hash = targetHash;
       }
-      return { action: "handled" };
+      return "handled";
     }
 
     if (getHashCategory(window.location.hash) === "narrow") {
@@ -400,10 +351,10 @@
       } else {
         window.location.hash = "";
       }
-      return { action: "handled" };
+      return "handled";
     }
 
-    return { action: "exit_app" };
+    return "exit_app";
   }
 
   function isPopoverCandidate(node) {
@@ -413,6 +364,65 @@
     if (id === "gear-menu-dropdown" || id === "personal-menu-dropdown") return true;
     if (node.classList && node.classList.contains("popover")) return true;
     return false;
+  }
+
+  function setupLinkAndPopupHandlers() {
+    document.addEventListener(
+      "click",
+      (ev) => {
+        const target = ev.target;
+        if (!target || !target.closest) return;
+
+        if (target.closest("#gear-menu, #personal-menu")) {
+          requestAnimationFrame(injectMenuEntry);
+          setTimeout(injectMenuEntry, 60);
+          return;
+        }
+
+        if (!isChatUi()) return;
+
+        const a = target.closest("a[href]");
+        if (!a) return;
+        const rawHref = a.getAttribute("href") || "";
+        if (!rawHref || rawHref.startsWith("#") || rawHref.startsWith("javascript:")) return;
+
+        let resolved;
+        try {
+          resolved = new URL(rawHref, window.location.href);
+        } catch (e) {
+          return;
+        }
+
+        const isDownload = a.hasAttribute("download");
+        const isDifferentHost = resolved.host.toLowerCase() !== window.location.host.toLowerCase();
+        const isNonHttp = resolved.protocol !== "http:" && resolved.protocol !== "https:";
+
+        if (isDownload || isDifferentHost || isNonHttp) {
+          const bridge = nativeBridge();
+          if (bridge && typeof bridge.onLinkClicked === "function") {
+            ev.preventDefault();
+            ev.stopPropagation();
+            bridge.onLinkClicked(resolved.href, Boolean(isDownload));
+          }
+        }
+      },
+      true,
+    );
+
+    const origOpen = window.open;
+    window.open = function (url) {
+      if (isChatUi() && url) {
+        try {
+          const resolved = new URL(String(url), window.location.href).href;
+          const bridge = nativeBridge();
+          if (bridge && typeof bridge.onWindowOpen === "function") {
+            bridge.onWindowOpen(resolved);
+            return null;
+          }
+        } catch (e) {}
+      }
+      return origOpen ? origOpen.apply(window, arguments) : null;
+    };
   }
 
   function setupDomHooks() {
@@ -435,7 +445,6 @@
       });
     }
 
-    // Lightweight direct-child observer on document.body (subtree: false -> zero scroll overhead).
     if (document.body) {
       const bodyObserver = new MutationObserver((mutations) => {
         for (let i = 0; i < mutations.length; i += 1) {
@@ -450,72 +459,31 @@
       });
       bodyObserver.observe(document.body, { childList: true, subtree: false });
     }
-
-    document.addEventListener(
-      "click",
-      (ev) => {
-        const target = ev.target;
-        if (target && target.closest && target.closest("#gear-menu, #personal-menu")) {
-          requestAnimationFrame(injectMenuEntry);
-          setTimeout(injectMenuEntry, 60);
-        }
-      },
-      true,
-    );
   }
 
+  window.__zulipSetServerUrl = function (url) {
+    configuredServerUrl = String(url || "").replace(/\/+$/, "");
+  };
+  window.__zulipApplyFontSize = applyFontSize;
+  window.__zulipNavigateHash = function (hash) {
+    try {
+      if (hash) {
+        window.location.hash = String(hash);
+      }
+    } catch (e) {}
+  };
+  window.__zulipHandleSpaBack = handleSpaBack;
+  window.__zulipReportMeta = reportMeta;
+
+  installNetworkHooks();
+  setupLinkAndPopupHandlers();
   recordCurrentHash();
   window.addEventListener("hashchange", recordCurrentHash);
   window.addEventListener("popstate", recordCurrentHash);
-
-  window.addEventListener(
-    "touchstart",
-    () => {
-      isTouching = true;
-      if (scrollSettleTimer !== null) {
-        clearTimeout(scrollSettleTimer);
-        scrollSettleTimer = null;
-      }
-    },
-    { passive: true, capture: true },
-  );
-
-  const onTouchRelease = (ev) => {
-    if (ev.touches && ev.touches.length > 0) return;
-    isTouching = false;
-    if (pendingScrollSync) {
-      scheduleScrollSettle(180);
-    }
-  };
-  window.addEventListener("touchend", onTouchRelease, { passive: true, capture: true });
-  window.addEventListener("touchcancel", onTouchRelease, { passive: true, capture: true });
-  window.addEventListener("scroll", onWindowScrollCapture, true);
 
   if (document.readyState === "loading") {
     document.addEventListener("DOMContentLoaded", setupDomHooks, { once: true });
   } else {
     setupDomHooks();
   }
-
-  browser.runtime.onMessage.addListener((msg) => {
-    if (!msg || typeof msg.type !== "string") return undefined;
-    if (msg.type === "navigateHash") {
-      try {
-        if (msg.hash) {
-          window.location.hash = msg.hash;
-        }
-        return Promise.resolve({ ok: true });
-      } catch (e) {
-        return Promise.resolve({ ok: false });
-      }
-    }
-    if (msg.type === "applyFontSize") {
-      applyFontSize(Number(msg.fontSizePx || 0));
-      return Promise.resolve({ ok: true });
-    }
-    if (msg.type === "handleSpaBack") {
-      return Promise.resolve(handleSpaBack());
-    }
-    return undefined;
-  });
 })();

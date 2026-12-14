@@ -6,6 +6,7 @@ import android.app.DownloadManager
 import android.content.ContentValues
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.content.res.Configuration
 import android.hardware.display.DisplayManager
 import android.net.ConnectivityManager
 import android.net.Network
@@ -168,7 +169,8 @@ class MainActivity : AppCompatActivity(), ChromiumEngineHolder.BridgeListener {
 
     private fun initChromiumEngine(root: FrameLayout, savedInstanceState: Bundle?): Boolean {
         return try {
-            ChromiumEngineHolder.ensureCommandLineInitialized(applicationContext)
+            ChromiumEngineHolder.ensureCommandLineInitialized(this)
+            ChromiumEngineHolder.syncColorSchemeWithSystem(this, applyLiveViaCdp = false)
             ChromiumEngineHolder.setBridgeListener(this)
             DeviceUtils.updateDeviceSpecificUserAgentSwitch(this)
             LibraryLoader.getInstance().ensureInitialized()
@@ -310,6 +312,7 @@ class MainActivity : AppCompatActivity(), ChromiumEngineHolder.BridgeListener {
                 rfhLifecycleState: Int,
             ) {
                 injectBridgeIfServerHost(wc)
+                ChromiumEngineHolder.syncColorSchemeWithSystem(this@MainActivity, applyLiveViaCdp = true)
             }
 
             override fun didStopLoading(url: GURL?, isKnownValid: Boolean) {
@@ -486,6 +489,7 @@ class MainActivity : AppCompatActivity(), ChromiumEngineHolder.BridgeListener {
     override fun onResume() {
         super.onResume()
         configureHighRefreshRate()
+        ChromiumEngineHolder.syncColorSchemeWithSystem(this, applyLiveViaCdp = true)
         val pendingFile = pendingInstallApkFile
         if (pendingFile != null && AppUpdater.canInstallPackages(this)) {
             pendingInstallApkFile = null
@@ -493,6 +497,14 @@ class MainActivity : AppCompatActivity(), ChromiumEngineHolder.BridgeListener {
                 AppUpdater.launchApkInstaller(this, pendingFile)
             }
         }
+    }
+
+    override fun onConfigurationChanged(newConfig: Configuration) {
+        super.onConfigurationChanged(newConfig)
+        shellManager?.contentViewRenderView?.setSurfaceViewBackgroundColor(
+            ContextCompat.getColor(this, R.color.window_bg),
+        )
+        ChromiumEngineHolder.syncColorSchemeWithSystem(this, applyLiveViaCdp = true)
     }
 
     override fun onStop() {

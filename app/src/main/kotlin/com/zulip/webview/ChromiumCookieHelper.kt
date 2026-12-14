@@ -73,6 +73,33 @@ object ChromiumCookieHelper {
         return sendCdpCommand(context, "Storage.clearCookies", null) != null
     }
 
+    fun applyColorSchemeViaCdp(context: Context, isDark: Boolean): Boolean {
+        val socketName = devtoolsSocketName(context)
+        val pageWsPaths = fetchPageWsPaths(socketName)
+        if (pageWsPaths.isEmpty()) return false
+        val value = if (isDark) "dark" else "light"
+        val params = JSONObject().apply {
+            put(
+                "features",
+                JSONArray().apply {
+                    put(
+                        JSONObject().apply {
+                            put("name", "prefers-color-scheme")
+                            put("value", value)
+                        },
+                    )
+                },
+            )
+        }
+        var applied = false
+        for (wsPath in pageWsPaths) {
+            if (sendCdpCommandToPath(socketName, wsPath, "Emulation.setEmulatedMedia", params) != null) {
+                applied = true
+            }
+        }
+        return applied
+    }
+
     fun readCookiesFromSqlite(context: Context, serverUrl: String): CookieSyncResult? {
         val target = serverUrl.trimEnd('/')
         if (target.isBlank()) return null
@@ -185,6 +212,15 @@ object ChromiumCookieHelper {
     private fun sendCdpCommand(context: Context, method: String, params: JSONObject?): JSONObject? {
         val socketName = devtoolsSocketName(context)
         val wsPath = fetchBrowserWsPath(socketName) ?: return null
+        return sendCdpCommandToPath(socketName, wsPath, method, params)
+    }
+
+    private fun sendCdpCommandToPath(
+        socketName: String,
+        wsPath: String,
+        method: String,
+        params: JSONObject?,
+    ): JSONObject? {
         val sock = LocalSocket()
         return try {
             sock.connect(LocalSocketAddress(socketName, LocalSocketAddress.Namespace.ABSTRACT))
@@ -226,6 +262,41 @@ object ChromiumCookieHelper {
             null
         } catch (_: Throwable) {
             null
+        } finally {
+            try {
+                sock.close()
+            } catch (_: Throwable) {
+            }
+        }
+    }
+
+    private fun fetchPageWsPaths(socketName: String): List<String> {
+        val sock = LocalSocket()
+        return try {
+            sock.connect(LocalSocketAddress(socketName, LocalSocketAddress.Namespace.ABSTRACT))
+            sock.soTimeout = CDP_TIMEOUT_MS
+            val req = "GET /json/list HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"
+            sock.outputStream.write(req.toByteArray(Charsets.US_ASCII))
+            sock.outputStream.flush()
+
+            val raw = sock.inputStream.readBytes().toString(Charsets.UTF_8)
+            val bodyIdx = raw.indexOf("\r\n\r\n")
+            if (bodyIdx < 0) return emptyList()
+            val body = raw.substring(bodyIdx + 4).trim()
+            val arr = JSONArray(body)
+            val out = mutableListOf<String>()
+            for (i in 0 until arr.length()) {
+                val obj = arr.optJSONObject(i) ?: continue
+                if (obj.optString("type", "") != "page") continue
+                val wsUrl = obj.optString("webSocketDebuggerUrl", "")
+                val pathIdx = wsUrl.indexOf("/devtools/")
+                if (pathIdx >= 0) {
+                    out.add(wsUrl.substring(pathIdx))
+                }
+            }
+            out
+        } catch (_: Throwable) {
+            emptyList()
         } finally {
             try {
                 sock.close()

@@ -531,6 +531,7 @@ public abstract class CommandLine {
     public static CommandLine getInstance() { return null; }
     public abstract void appendSwitch(String switchString);
     public abstract void appendSwitchWithValue(String switchString, String value);
+    public abstract void removeSwitch(String switchString);
     public abstract boolean hasSwitch(String switchString);
 }
 """,
@@ -813,7 +814,7 @@ def main():
     props = read_properties(PROPS_FILE)
     rev = props["chromiumSnapshotRevision"]
     apktool_ver = props.get("apktoolVersion", "2.11.1")
-    stamp_val = f"rev={rev};apktool={apktool_ver};v=4"
+    stamp_val = f"rev={rev};apktool={apktool_ver};v=5"
 
     dex_dir = os.path.join(CACHE_DIR, f"dex-{rev}")
     if (

@@ -1,6 +1,8 @@
 package com.zulip.webview
 
+import android.app.UiModeManager
 import android.content.Context
+import android.content.res.Configuration
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
@@ -39,6 +41,18 @@ object ChromiumEngineHolder {
     @Volatile
     internal var bridgeListener: BridgeListener? = null
 
+    fun isSystemDarkMode(context: Context): Boolean {
+        val configDark =
+            (context.resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK) ==
+                Configuration.UI_MODE_NIGHT_YES
+        if (configDark) return true
+        return try {
+            context.getSystemService(UiModeManager::class.java)?.nightMode == UiModeManager.MODE_NIGHT_YES
+        } catch (_: Throwable) {
+            false
+        }
+    }
+
     fun ensureCommandLineInitialized(context: Context) {
         if (CommandLine.isInitialized()) return
         val profileDir = ChromiumCookieHelper.profileDir(context)
@@ -46,16 +60,42 @@ object ChromiumEngineHolder {
         val mobileUa =
             "Mozilla/5.0 (Linux; Android ${Build.VERSION.RELEASE}; Mobile) " +
                 "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/$CHROMIUM_UA_VERSION Mobile Safari/537.36"
-        CommandLine.init(
-            arrayOf(
-                "content_shell",
-                "--user-data-dir=${profileDir.absolutePath}",
-                "--content-shell-hide-toolbar",
-                "--use-mobile-user-agent",
-                "--user-agent=$mobileUa",
-                "--remote-debugging-socket-name=$socketName",
-            ),
+        val args = mutableListOf(
+            "content_shell",
+            "--user-data-dir=${profileDir.absolutePath}",
+            "--content-shell-hide-toolbar",
+            "--use-mobile-user-agent",
+            "--user-agent=$mobileUa",
+            "--remote-debugging-socket-name=$socketName",
         )
+        if (isSystemDarkMode(context)) {
+            args.add("--force-dark-mode")
+        }
+        CommandLine.init(args.toTypedArray())
+    }
+
+    fun syncColorSchemeWithSystem(context: Context, applyLiveViaCdp: Boolean = false) {
+        val dark = isSystemDarkMode(context)
+        runCatching {
+            if (CommandLine.isInitialized()) {
+                val cmd = CommandLine.getInstance()
+                if (dark) {
+                    if (!cmd.hasSwitch("force-dark-mode")) {
+                        cmd.appendSwitch("force-dark-mode")
+                    }
+                } else {
+                    if (cmd.hasSwitch("force-dark-mode")) {
+                        cmd.removeSwitch("force-dark-mode")
+                    }
+                }
+            }
+        }
+        if (applyLiveViaCdp) {
+            val appCtx = context.applicationContext
+            cdpExecutor.execute {
+                ChromiumCookieHelper.applyColorSchemeViaCdp(appCtx, dark)
+            }
+        }
     }
 
     fun attachWebContents(webContents: WebContents?) {

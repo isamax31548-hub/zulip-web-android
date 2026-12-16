@@ -1,5 +1,10 @@
 package com.zulip.webview.updater
 
+import android.content.Context
+import androidx.test.core.app.ApplicationProvider
+import androidx.work.WorkInfo
+import androidx.work.WorkManager
+import androidx.work.testing.WorkManagerTestInitHelper
 import com.zulip.webview.background.BackgroundSyncPrefs
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -7,7 +12,12 @@ import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import org.junit.runner.RunWith
+import org.robolectric.RobolectricTestRunner
+import org.robolectric.annotation.Config
 
+@RunWith(RobolectricTestRunner::class)
+@Config(sdk = [31])
 class AppUpdaterTest {
     @Test
     fun normalizeRepoSlugHandlesShortAndFullGithubUrls() {
@@ -83,5 +93,38 @@ class AppUpdaterTest {
 
         val disabled = enabledRecent.copy(autoCheckEnabled = false)
         assertFalse(AppUpdater.shouldAutoCheckNow(disabled, nowMs = 1_000_000L + dayMs * 10))
+    }
+
+    @Test
+    fun releaseInfoRoundTripAndDailyWorkScheduleSync() {
+        val context: Context = ApplicationProvider.getApplicationContext()
+        WorkManagerTestInitHelper.initializeTestWorkManager(context)
+
+        val release = AppUpdater.ReleaseInfo(
+            tagName = "v9.9.9",
+            versionName = "9.9.9",
+            releaseVersionCode = 999,
+            apkUrl = "https://github.com/isamax31548-hub/zulip-web-android/releases/download/v9.9.9/app.apk",
+            apkName = "zulip-web-9.9.9.apk",
+            apkSizeBytes = 105_000_000L,
+            sha256Hex = "a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f90",
+            notes = "Новое обновление",
+        )
+        val restored = AppUpdater.ReleaseInfo.fromJson(release.toJson().toString())
+        assertEquals(release, restored)
+
+        BackgroundSyncPrefs.setPendingUpdateReleaseJson(context, release.toJson().toString())
+        assertEquals(release, AppUpdater.getValidPendingRelease(context))
+
+        BackgroundSyncPrefs.saveAutoUpdatePrefs(context, autoCheckEnabled = true, githubRepo = BackgroundSyncPrefs.DEFAULT_GITHUB_REPO)
+        AppUpdateScheduler.syncSchedule(context)
+        val wm = WorkManager.getInstance(context)
+        val activeInfos = wm.getWorkInfosForUniqueWork(AppUpdateScheduler.DAILY_UPDATE_WORK_NAME).get()
+        assertTrue(activeInfos.any { it.state == WorkInfo.State.ENQUEUED || it.state == WorkInfo.State.RUNNING })
+
+        BackgroundSyncPrefs.saveAutoUpdatePrefs(context, autoCheckEnabled = false, githubRepo = BackgroundSyncPrefs.DEFAULT_GITHUB_REPO)
+        AppUpdateScheduler.syncSchedule(context)
+        val cancelledInfos = wm.getWorkInfosForUniqueWork(AppUpdateScheduler.DAILY_UPDATE_WORK_NAME).get()
+        assertTrue(cancelledInfos.all { it.state == WorkInfo.State.CANCELLED })
     }
 }

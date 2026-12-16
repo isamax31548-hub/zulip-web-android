@@ -35,6 +35,8 @@ object BackgroundSyncPrefs {
     private const val KEY_GITHUB_REPO = "github_repo"
     private const val KEY_LAST_UPDATE_CHECK_MS = "last_update_check_ms"
     private const val KEY_SKIPPED_UPDATE_TAG = "skipped_update_tag"
+    private const val KEY_LAST_NOTIFIED_UPDATE_TAG = "last_notified_update_tag"
+    private const val KEY_PENDING_UPDATE_RELEASE_JSON = "pending_update_release_json"
 
     const val DEFAULT_GITHUB_REPO = "isamax31548-hub/zulip-web-android"
 
@@ -79,6 +81,8 @@ object BackgroundSyncPrefs {
         val githubRepo: String,
         val lastCheckEpochMs: Long,
         val skippedTag: String?,
+        val lastNotifiedTag: String? = null,
+        val pendingReleaseJson: String? = null,
     )
 
     private fun prefs(context: Context): SharedPreferences =
@@ -248,6 +252,7 @@ object BackgroundSyncPrefs {
         isInteractive: Boolean,
         isPowerSaveMode: Boolean,
         consecutiveIdleChecks: Int,
+        hasActiveNotifications: Boolean = false,
     ): Int? {
         return when (powerMode) {
             MODE_ULTRA_SAVER -> null
@@ -260,6 +265,8 @@ object BackgroundSyncPrefs {
                     30
                 } else if (isInteractive) {
                     if (consecutiveIdleChecks >= 5) 5 else 3
+                } else if (hasActiveNotifications) {
+                    if (consecutiveIdleChecks < 6) 3 else 5
                 } else {
                     when {
                         consecutiveIdleChecks < 3 -> 5
@@ -280,6 +287,8 @@ object BackgroundSyncPrefs {
             githubRepo = repo,
             lastCheckEpochMs = p.getLong(KEY_LAST_UPDATE_CHECK_MS, 0L),
             skippedTag = p.getString(KEY_SKIPPED_UPDATE_TAG, null)?.takeIf { it.isNotBlank() },
+            lastNotifiedTag = p.getString(KEY_LAST_NOTIFIED_UPDATE_TAG, null)?.takeIf { it.isNotBlank() },
+            pendingReleaseJson = p.getString(KEY_PENDING_UPDATE_RELEASE_JSON, null)?.takeIf { it.isNotBlank() },
         )
     }
 
@@ -303,6 +312,26 @@ object BackgroundSyncPrefs {
                 remove(KEY_SKIPPED_UPDATE_TAG)
             } else {
                 putString(KEY_SKIPPED_UPDATE_TAG, tag)
+            }
+        }
+    }
+
+    fun setLastNotifiedUpdateTag(context: Context, tag: String?) {
+        prefs(context).edit {
+            if (tag.isNullOrBlank()) {
+                remove(KEY_LAST_NOTIFIED_UPDATE_TAG)
+            } else {
+                putString(KEY_LAST_NOTIFIED_UPDATE_TAG, tag)
+            }
+        }
+    }
+
+    fun setPendingUpdateReleaseJson(context: Context, releaseJson: String?) {
+        prefs(context).edit {
+            if (releaseJson.isNullOrBlank()) {
+                remove(KEY_PENDING_UPDATE_RELEASE_JSON)
+            } else {
+                putString(KEY_PENDING_UPDATE_RELEASE_JSON, releaseJson)
             }
         }
     }

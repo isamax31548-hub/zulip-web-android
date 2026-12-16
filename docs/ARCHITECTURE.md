@@ -1,4 +1,4 @@
-# Архитектура Zulip Web Android (`v1.3.2`)
+# Архитектура Zulip Web Android (`v1.3.3`)
 
 Документ описывает внутреннее устройство приложения, встроенный движок **Chromium 160 (`ContentShell` / Blink)**, синхронизацию куки, фоновый опрос без push-сервисов и автоматическую сборку.
 
@@ -9,11 +9,11 @@
 ```mermaid
 flowchart TD
     App["ZulipApplication\n(ChromiumResourceMapper + CommandLine + LibraryLoader)"] --> Main["MainActivity\n(ShellManager + WebContents + 120Hz Surface)"]
-    Main <-->|"JavascriptInjector (ZulipNative)\n+ evaluateJavaScriptForTests"| Bridge["zulip_bridge.js\n(Шрифт 16px, меню, SPA Back, /json/messages/flags)"]
+    Main <-->|"JavascriptInjector (ZulipNative)\n+ evaluateJavaScriptForTests"| Bridge["zulip_bridge.js\n(Шрифт 16px, меню, SPA Back, /json/events + /json/messages/flags)"]
     Main -->|"LocalSocket (SO_PEERCRED uid==getuid)\nCDP Storage.getCookies / Network.clearBrowserCache"| Cookies["ChromiumCookieHelper\n(CDP + SQLite Cookies fallback)"]
     Cookies --> Prefs["BackgroundSyncPrefs\n(SharedPreferences)"]
     Main --> Nav["ZulipNavigationPolicy\n(Keycloak/OIDC/SAML in-app, внешние ссылки наружу)"]
-    Main --> Updater["AppUpdater\n(GitHub Releases API + SHA-256 + FileProvider)"]
+    Main --> Updater["AppUpdater + AppUpdateCheckWorker\n(Ежедневный WorkManager 24h + GitHub Releases + SHA-256)"]
 
     Sched["ZulipBackgroundScheduler\n(AlarmManager + WorkManager)"] --> Poll["ZulipPollWorker / ZulipPollEngine\n(GET /json/events?dont_block=true)"]
     Prefs --> Poll
@@ -50,7 +50,10 @@ flowchart TD
   - Так как `ContentShell` по умолчанию держит `CookieMonster` только в памяти, при коммите навигации, загрузке страницы и уходе в фон `ChromiumCookieHelper.syncCookiesViaCdp` забирает актуальные куки (включая `HttpOnly` `__Host-sessionid` и `__Host-csrftoken`) через `Storage.getCookies`, атомарно сохраняет их в приватный файл `<filesDir>/chromium_cookies_vault.json` и обновляет `BackgroundSyncPrefs`.
   - При холодном запуске (`MainActivity.onBrowserStartupComplete`) `ChromiumEngineHolder.restoreCookiesBeforeLaunch` восстанавливает куки из `chromium_cookies_vault.json` в Chromium через `Storage.setCookies` **до** вызова `ShellManager.launchShell(targetUrl)`, чтобы пользователь не разлогинивался после выгрузки процесса Android.
 - **Vault & SQLite fallback:** при холодном фоновом запуске `ZulipPollWorker` может прочитать `chromium_cookies_vault.json` или `<filesDir>/chromium_profile/.../Cookies` в режиме `OPEN_READONLY`.
-- **Экономичный опрос (`ZulipPollEngine`):** использует короткий `GET /json/events?dont_block=true` по адаптивному расписанию `AlarmManager.setAndAllowWhileIdle` (3 → 5 → 10 → 15 → 30 мин) и полностью останавливается, пока приложение открыто на экране.
+- **Экономичный опрос (`ZulipPollEngine`) и кросс-девайсное снятие уведомлений:**
+  - Использует короткий `GET /json/events?dont_block=true` по адаптивному расписанию `AlarmManager.setAndAllowWhileIdle` (3 → 5 → 10 → 15 → 30 мин; пока в шторке висят непрочитанные уведомления — 3–5 мин) и полностью останавливается, пока приложение открыто на экране.
+  - События `update_message_flags` (`read`) и `delete_message` обрабатываются хронологически до показа новых уведомлений (чтобы уже прочитанные на ПК сообщения не вызывали ложный звук), поддерживают частичное прочтение треда в `MessagingStyle`, устойчивы к перезаписи `notification.group` на Huawei EMUI / HarmonyOS и дополнительно сверяются при разблокировке экрана (`ACTION_USER_PRESENT`), при входе в приложение (`MainActivity.onStart`) и по входящим `/json/events` во встроенном браузере.
+- **Ежедневное автообновление (`AppUpdateScheduler` / `AppUpdateCheckWorker`):** периодическая задача `WorkManager` (раз в 24 часа) + резервная проверка в фоновом цикле и в `MainActivity.onStart` проверяют свежий релиз на GitHub и при выходе новой версии показывают системное уведомление в канале `app-updates`.
 
 ---
 

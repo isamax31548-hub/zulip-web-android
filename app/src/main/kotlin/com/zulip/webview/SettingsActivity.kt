@@ -34,6 +34,7 @@ import com.zulip.webview.background.NativeNotificationRenderer
 import com.zulip.webview.background.ZulipBackgroundScheduler
 import com.zulip.webview.background.ZulipPollEngine
 import com.zulip.webview.background.ZulipSessionApiClient
+import com.zulip.webview.updater.AppUpdateScheduler
 import com.zulip.webview.updater.AppUpdateUi
 import com.zulip.webview.updater.AppUpdater
 import java.io.File
@@ -479,7 +480,12 @@ class SettingsActivity : AppCompatActivity() {
             githubRepoInput.setText(updatePrefs.githubRepo)
         }
         val (installedName, installedCode) = AppUpdater.getInstalledVersion(applicationContext)
-        appVersionText.text = "Версия: $installedName (код $installedCode)"
+        val lastUpdateStr = if (updatePrefs.lastCheckEpochMs <= 0L) {
+            "ещё не выполнялась"
+        } else {
+            SimpleDateFormat("dd.MM HH:mm", Locale.getDefault()).format(Date(updatePrefs.lastCheckEpochMs))
+        }
+        appVersionText.text = "Версия: $installedName (код $installedCode)\nПоследняя проверка обновлений: $lastUpdateStr"
         suppressListeners = false
 
         val hasNotifPerm = renderer.hasNotificationPermission() &&
@@ -564,6 +570,7 @@ class SettingsActivity : AppCompatActivity() {
             autoCheckEnabled = autoUpdateSwitch.isChecked,
             githubRepo = normalized,
         )
+        AppUpdateScheduler.syncSchedule(applicationContext)
     }
 
     internal fun installOrRequestPermission(file: File) {
@@ -592,6 +599,7 @@ class SettingsActivity : AppCompatActivity() {
             return
         }
         BackgroundSyncPrefs.saveAutoUpdatePrefs(applicationContext, autoUpdateSwitch.isChecked, slug)
+        AppUpdateScheduler.syncSchedule(applicationContext)
         githubRepoInput.setText(slug)
 
         checkUpdateBtn.isEnabled = false
@@ -600,6 +608,7 @@ class SettingsActivity : AppCompatActivity() {
             runOnUiThread {
                 if (isFinishing || isDestroyed) return@runOnUiThread
                 checkUpdateBtn.isEnabled = true
+                refreshUi()
                 when (res) {
                     is AppUpdater.CheckResult.UpdateAvailable -> {
                         AppUpdateUi.showUpdateDialog(

@@ -1,14 +1,28 @@
 package com.zulip.webview
 
 import android.app.Application
+import android.content.BroadcastReceiver
 import android.content.Context
+import android.content.Intent
+import android.content.IntentFilter
+import androidx.core.content.ContextCompat
+import com.zulip.webview.background.BackgroundSyncPrefs
+import com.zulip.webview.background.NativeNotificationRenderer
+import com.zulip.webview.background.ZulipPollEngine
+import com.zulip.webview.updater.AppUpdateScheduler
 import org.chromium.base.ApplicationStatus
 import org.chromium.base.ContextUtils
 import org.chromium.base.PathUtils
 import org.chromium.base.library_loader.LibraryLoader
 import org.chromium.net.NetworkChangeNotifier
+import java.util.concurrent.Executors
 
 class ZulipApplication : Application() {
+    private val unlockSyncExecutor = Executors.newSingleThreadExecutor()
+
+    @Volatile
+    private var lastUnlockSyncEpochMs: Long = 0L
+
     override fun attachBaseContext(base: Context) {
         super.attachBaseContext(base)
         ChromiumResourceMapper.remapAll(base)
@@ -27,13 +41,61 @@ class ZulipApplication : Application() {
 
     override fun onCreate() {
         super.onCreate()
-        runCatching {
+        val isBrowserProcess = runCatching {
             val processName = ContextUtils.getProcessName() ?: ""
-            if (!processName.contains(":")) {
-                ChromiumEngineHolder.ensureCommandLineInitialized(this)
-                NetworkChangeNotifier.init()
-                NetworkChangeNotifier.setAutoDetectConnectivityState(true)
-            }
+            !processName.contains(":")
+        }.getOrDefault(true)
+
+        if (!isBrowserProcess) return
+
+        runCatching {
+            ChromiumEngineHolder.ensureCommandLineInitialized(this)
+            NetworkChangeNotifier.init()
+            NetworkChangeNotifier.setAutoDetectConnectivityState(true)
         }
+
+        AppUpdateScheduler.syncSchedule(this)
+        registerUnlockNotificationSyncReceiver()
+    }
+
+    private fun registerUnlockNotificationSyncReceiver() {
+        runCatching {
+            val receiver = object : BroadcastReceiver() {
+                override fun onReceive(context: Context, intent: Intent?) {
+                    if (intent?.action != Intent.ACTION_USER_PRESENT) return
+                    val now = System.currentTimeMillis()
+                    if (now - lastUnlockSyncEpochMs < UNLOCK_SYNC_DEBOUNCE_MS) return
+
+                    val appContext = context.applicationContext
+                    val session = BackgroundSyncPrefs.getSession(appContext)
+                    val serverUrl = session.serverUrl
+                    val userId = session.userId
+                    if (serverUrl.isNullOrBlank() || userId <= 0) return
+
+                    lastUnlockSyncEpochMs = now
+                    unlockSyncExecutor.execute {
+                        val hasActive = NativeNotificationRenderer(appContext)
+                            .hasActiveNotificationsForAccount(serverUrl, userId)
+                        if (!hasActive) return@execute
+                        val status = BackgroundSyncPrefs.getStatus(appContext)
+                        if (status.isAppInForeground) {
+                            ZulipPollEngine.reconcileActiveNotifications(appContext)
+                        } else {
+                            ZulipPollEngine.runPoll(appContext, force = false)
+                        }
+                    }
+                }
+            }
+            ContextCompat.registerReceiver(
+                this,
+                receiver,
+                IntentFilter(Intent.ACTION_USER_PRESENT),
+                ContextCompat.RECEIVER_NOT_EXPORTED,
+            )
+        }
+    }
+
+    companion object {
+        private const val UNLOCK_SYNC_DEBOUNCE_MS = 15_000L
     }
 }

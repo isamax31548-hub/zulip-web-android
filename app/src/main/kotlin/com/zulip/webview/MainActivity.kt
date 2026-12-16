@@ -44,7 +44,9 @@ import androidx.core.view.isVisible
 import com.zulip.webview.background.BackgroundSyncPrefs
 import com.zulip.webview.background.NativeNotificationRenderer
 import com.zulip.webview.background.ZulipBackgroundScheduler
+import com.zulip.webview.background.ZulipPollEngine
 import com.zulip.webview.background.ZulipSessionApiClient
+import com.zulip.webview.updater.AppUpdateScheduler
 import com.zulip.webview.updater.AppUpdateUi
 import com.zulip.webview.updater.AppUpdater
 import org.chromium.base.library_loader.LibraryLoader
@@ -66,6 +68,7 @@ import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
 import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicBoolean
 
 class MainActivity : AppCompatActivity(), ChromiumEngineHolder.BridgeListener {
     private val verifyExecutor = Executors.newSingleThreadExecutor()
@@ -90,6 +93,9 @@ class MainActivity : AppCompatActivity(), ChromiumEngineHolder.BridgeListener {
     private var hasAskedNotificationPermission: Boolean = false
     private var networkCallback: ConnectivityManager.NetworkCallback? = null
     internal var pendingInstallApkFile: File? = null
+    private val isCheckingUpdate = AtomicBoolean(false)
+    private var lastPromptedUpdateTagInSession: String? = null
+    private var pendingOpenUpdateDialog: Boolean = false
 
     private val cachedBridgeScript: String by lazy {
         try {
@@ -125,6 +131,7 @@ class MainActivity : AppCompatActivity(), ChromiumEngineHolder.BridgeListener {
         }
 
         pendingNarrowHash = extractNarrowHash(intent)
+        pendingOpenUpdateDialog = intent?.getBooleanExtra(AppUpdater.EXTRA_OPEN_UPDATE_DIALOG, false) == true
 
         val root = FrameLayout(this)
         val pb = ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal).apply {
@@ -164,7 +171,7 @@ class MainActivity : AppCompatActivity(), ChromiumEngineHolder.BridgeListener {
 
         registerBackNavigation()
         registerConnectivityWatcher()
-        maybeCheckForAppUpdateInBackground()
+        AppUpdateScheduler.syncSchedule(applicationContext)
     }
 
     private fun initChromiumEngine(root: FrameLayout, savedInstanceState: Bundle?): Boolean {
@@ -474,6 +481,10 @@ class MainActivity : AppCompatActivity(), ChromiumEngineHolder.BridgeListener {
             finish()
             return
         }
+        if (intent.getBooleanExtra(AppUpdater.EXTRA_OPEN_UPDATE_DIALOG, false)) {
+            intent.removeExtra(AppUpdater.EXTRA_OPEN_UPDATE_DIALOG)
+            openUpdateDialogFromNotification()
+        }
         val hash = extractNarrowHash(intent) ?: return
         val base = serverUrl.trimEnd('/')
         val activeUrl = currentUrl ?: ""
@@ -491,6 +502,14 @@ class MainActivity : AppCompatActivity(), ChromiumEngineHolder.BridgeListener {
         ZulipBackgroundScheduler.cancelAlarmOnly(applicationContext)
         activeWebContents()?.updateWebContentsVisibility(2) // Visibility.VISIBLE
         ChromiumEngineHolder.requestCookieSync(applicationContext)
+        reconcileActiveNotificationsAsync()
+        if (pendingOpenUpdateDialog) {
+            pendingOpenUpdateDialog = false
+            intent?.removeExtra(AppUpdater.EXTRA_OPEN_UPDATE_DIALOG)
+            openUpdateDialogFromNotification()
+        } else {
+            maybeCheckForAppUpdateInBackground()
+        }
     }
 
     override fun onResume() {
@@ -584,6 +603,22 @@ class MainActivity : AppCompatActivity(), ChromiumEngineHolder.BridgeListener {
         }
 
         @JavascriptInterface
+        fun onAllMessagesRead() {
+            mainHandler.post {
+                if (isFinishing || isDestroyed || !isTrustedOrigin()) return@post
+                onBridgeAllMessagesRead()
+            }
+        }
+
+        @JavascriptInterface
+        fun onNarrowMessagesRead() {
+            mainHandler.post {
+                if (isFinishing || isDestroyed || !isTrustedOrigin()) return@post
+                onBridgeNarrowMessagesRead()
+            }
+        }
+
+        @JavascriptInterface
         fun onWebFontSizeChanged(fontSizePx: Int) {
             if (fontSizePx !in 12..24) return
             mainHandler.post {
@@ -653,6 +688,7 @@ class MainActivity : AppCompatActivity(), ChromiumEngineHolder.BridgeListener {
             maybeAskNotificationPermission()
             ZulipBackgroundScheduler.scheduleNext(appCtx)
             applyPendingNarrowIfReady()
+            reconcileActiveNotificationsAsync()
         }
         ChromiumEngineHolder.requestCookieSync(appCtx)
         verifySessionIfNeeded()
@@ -677,7 +713,8 @@ class MainActivity : AppCompatActivity(), ChromiumEngineHolder.BridgeListener {
             val arr = JSONArray(messagesJson)
             val ids = mutableSetOf<Int>()
             for (i in 0 until arr.length()) {
-                ids.add(arr.getInt(i))
+                val id = arr.optInt(i, -1)
+                if (id > 0) ids.add(id)
             }
             if (ids.isNotEmpty()) {
                 NativeNotificationRenderer(appCtx).removeReadNotifications(
@@ -688,6 +725,41 @@ class MainActivity : AppCompatActivity(), ChromiumEngineHolder.BridgeListener {
                 )
             }
         } catch (_: Exception) {
+        }
+    }
+
+    override fun onBridgeAllMessagesRead() {
+        val appCtx = applicationContext
+        val session = BackgroundSyncPrefs.getSession(appCtx)
+        val serverUrl = session.serverUrl ?: return
+        val userId = session.userId
+        if (userId <= 0) return
+        NativeNotificationRenderer(appCtx).removeReadNotifications(
+            realmUrl = serverUrl,
+            userId = userId,
+            readMessageIds = emptySet(),
+            readAll = true,
+        )
+    }
+
+    override fun onBridgeNarrowMessagesRead() {
+        reconcileActiveNotificationsAsync()
+    }
+
+    internal fun reconcileActiveNotificationsAsync() {
+        val appCtx = applicationContext
+        val session = BackgroundSyncPrefs.getSession(appCtx)
+        val serverUrl = session.serverUrl
+        val userId = session.userId
+        if (serverUrl.isNullOrBlank() || userId <= 0) return
+        if (!NativeNotificationRenderer(appCtx).hasActiveNotificationsForAccount(serverUrl, userId)) {
+            return
+        }
+        try {
+            verifyExecutor.execute {
+                ZulipPollEngine.reconcileActiveNotifications(appCtx)
+            }
+        } catch (_: Throwable) {
         }
     }
 
@@ -704,18 +776,29 @@ class MainActivity : AppCompatActivity(), ChromiumEngineHolder.BridgeListener {
         enqueueAuthenticatedDownload(url, "", "")
     }
 
-    internal fun maybeCheckForAppUpdateInBackground() {
+    private fun openUpdateDialogFromNotification() {
         val appCtx = applicationContext
-        val prefs = BackgroundSyncPrefs.getUpdatePrefs(appCtx)
-        if (!AppUpdater.shouldAutoCheckNow(prefs)) return
-
+        AppUpdater.cancelUpdateNotification(appCtx)
+        val cached = AppUpdater.getValidPendingRelease(appCtx)
+        if (cached != null) {
+            lastPromptedUpdateTagInSession = cached.tagName
+            AppUpdateUi.showUpdateDialog(
+                activity = this,
+                release = cached,
+                allowSkip = true,
+            ) { file ->
+                installOrRequestPermission(file)
+            }
+            return
+        }
+        if (!isCheckingUpdate.compareAndSet(false, true)) return
         verifyExecutor.execute {
-            val result = AppUpdater.checkLatestRelease(appCtx)
-            if (result is AppUpdater.CheckResult.UpdateAvailable) {
-                val latestPrefs = BackgroundSyncPrefs.getUpdatePrefs(appCtx)
-                if (result.release.tagName != latestPrefs.skippedTag) {
+            try {
+                val result = AppUpdater.checkLatestRelease(appCtx)
+                if (result is AppUpdater.CheckResult.UpdateAvailable) {
                     runOnUiThread {
                         if (!isFinishing && !isDestroyed) {
+                            lastPromptedUpdateTagInSession = result.release.tagName
                             AppUpdateUi.showUpdateDialog(
                                 activity = this,
                                 release = result.release,
@@ -726,6 +809,62 @@ class MainActivity : AppCompatActivity(), ChromiumEngineHolder.BridgeListener {
                         }
                     }
                 }
+            } finally {
+                isCheckingUpdate.set(false)
+            }
+        }
+    }
+
+    internal fun maybeCheckForAppUpdateInBackground() {
+        val appCtx = applicationContext
+        val prefs = BackgroundSyncPrefs.getUpdatePrefs(appCtx)
+        if (!prefs.autoCheckEnabled) return
+
+        if (!AppUpdater.shouldAutoCheckNow(prefs)) {
+            val pending = AppUpdater.getValidPendingRelease(appCtx)
+            if (pending != null &&
+                pending.tagName != prefs.skippedTag &&
+                pending.tagName != lastPromptedUpdateTagInSession
+            ) {
+                lastPromptedUpdateTagInSession = pending.tagName
+                AppUpdater.cancelUpdateNotification(appCtx)
+                AppUpdateUi.showUpdateDialog(
+                    activity = this,
+                    release = pending,
+                    allowSkip = true,
+                ) { file ->
+                    installOrRequestPermission(file)
+                }
+            }
+            return
+        }
+
+        if (!isCheckingUpdate.compareAndSet(false, true)) return
+        verifyExecutor.execute {
+            try {
+                val result = AppUpdater.checkLatestRelease(appCtx)
+                if (result is AppUpdater.CheckResult.UpdateAvailable) {
+                    val latestPrefs = BackgroundSyncPrefs.getUpdatePrefs(appCtx)
+                    if (result.release.tagName != latestPrefs.skippedTag) {
+                        runOnUiThread {
+                            if (!isFinishing && !isDestroyed &&
+                                lastPromptedUpdateTagInSession != result.release.tagName
+                            ) {
+                                lastPromptedUpdateTagInSession = result.release.tagName
+                                AppUpdater.cancelUpdateNotification(appCtx)
+                                AppUpdateUi.showUpdateDialog(
+                                    activity = this,
+                                    release = result.release,
+                                    allowSkip = true,
+                                ) { file ->
+                                    installOrRequestPermission(file)
+                                }
+                            }
+                        }
+                    }
+                }
+            } finally {
+                isCheckingUpdate.set(false)
             }
         }
     }
@@ -774,6 +913,7 @@ class MainActivity : AppCompatActivity(), ChromiumEngineHolder.BridgeListener {
                         maybeAskNotificationPermission()
                         ZulipBackgroundScheduler.scheduleNext(appCtx)
                         applyPendingNarrowIfReady()
+                        reconcileActiveNotificationsAsync()
                     }
                 }
             } finally {

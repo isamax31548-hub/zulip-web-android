@@ -71,6 +71,14 @@ object ZulipBackgroundScheduler {
         val pm = appContext.getSystemService(PowerManager::class.java)
         val isInteractive = pm?.isInteractive ?: false
         val isPowerSave = pm?.isPowerSaveMode ?: false
+        val hasActiveNotifications = if (session.userId > 0) {
+            NativeNotificationRenderer(appContext).hasActiveNotificationsForAccount(
+                session.serverUrl,
+                session.userId,
+            )
+        } else {
+            false
+        }
 
         val delayMinutes = BackgroundSyncPrefs.computeNextAlarmDelayMinutes(
             powerMode = settings.powerMode,
@@ -78,6 +86,7 @@ object ZulipBackgroundScheduler {
             isInteractive = isInteractive,
             isPowerSaveMode = isPowerSave,
             consecutiveIdleChecks = status.consecutiveIdleChecks,
+            hasActiveNotifications = hasActiveNotifications,
         )
 
         if (delayMinutes == null) {

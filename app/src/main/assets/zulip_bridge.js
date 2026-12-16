@@ -152,6 +152,49 @@
     } catch (e) {}
   }
 
+  function inspectEventsResponseText(responseText) {
+    try {
+      if (!responseText || responseText.indexOf("events") === -1) return;
+      const data = JSON.parse(responseText);
+      const events = data && Array.isArray(data.events) ? data.events : null;
+      if (!events || events.length === 0) return;
+
+      const dismissIds = [];
+      let readAll = false;
+      for (let i = 0; i < events.length; i += 1) {
+        const ev = events[i];
+        if (!ev || typeof ev !== "object") continue;
+        if (ev.type === "update_message_flags" && ev.op === "add" && ev.flag === "read") {
+          if (ev.all === true) {
+            readAll = true;
+          } else if (Array.isArray(ev.messages)) {
+            for (let j = 0; j < ev.messages.length; j += 1) {
+              const id = Number(ev.messages[j]);
+              if (id > 0) dismissIds.push(id);
+            }
+          }
+        } else if (ev.type === "delete_message") {
+          if (Array.isArray(ev.message_ids)) {
+            for (let j = 0; j < ev.message_ids.length; j += 1) {
+              const id = Number(ev.message_ids[j]);
+              if (id > 0) dismissIds.push(id);
+            }
+          }
+          const singleId = Number(ev.message_id);
+          if (singleId > 0) dismissIds.push(singleId);
+        }
+      }
+
+      const bridge = nativeBridge();
+      if (!bridge) return;
+      if (readAll && typeof bridge.onAllMessagesRead === "function") {
+        bridge.onAllMessagesRead();
+      } else if (dismissIds.length > 0 && typeof bridge.onMessagesRead === "function") {
+        bridge.onMessagesRead(JSON.stringify(dismissIds));
+      }
+    } catch (e) {}
+  }
+
   function inspectApiPayload(method, url, body) {
     try {
       const m = String(method || "GET").toUpperCase();
@@ -173,11 +216,13 @@
       if (m === "POST" && u.indexOf("/json/messages/flags") !== -1) {
         const op = params.get("op");
         const flag = params.get("flag");
-        const messages = params.get("messages");
-        if (op === "add" && flag === "read" && messages) {
+        if (op === "add" && flag === "read") {
           const bridge = nativeBridge();
-          if (bridge && typeof bridge.onMessagesRead === "function") {
-            bridge.onMessagesRead(String(messages));
+          const messages = params.get("messages");
+          if (messages) {
+            if (bridge && typeof bridge.onMessagesRead === "function") {
+              bridge.onMessagesRead(String(messages));
+            }
           }
         }
       } else if ((m === "PATCH" || m === "POST") && u.indexOf("/json/settings") !== -1) {
@@ -201,14 +246,42 @@
       if (typeof window.fetch === "function" && !window.fetch.__zulipHooked) {
         const origFetch = window.fetch.bind(window);
         const wrappedFetch = function (input, init) {
+          let url = "";
+          let method = "GET";
           try {
-            const url = typeof input === "string" ? input : (input && input.url) || "";
-            const method = (init && init.method) || (input && input.method) || "GET";
+            url = typeof input === "string" ? input : (input && input.url) || "";
+            method = (init && init.method) || (input && input.method) || "GET";
             if (init && init.body) {
               inspectApiPayload(method, url, init.body);
             }
           } catch (e) {}
-          return origFetch(input, init);
+          const promise = origFetch(input, init);
+          if (url && promise && typeof promise.then === "function") {
+            if (url.indexOf("/json/events") !== -1) {
+              promise.then((resp) => {
+                try {
+                  if (resp && resp.ok && typeof resp.clone === "function") {
+                    resp.clone().text().then(inspectEventsResponseText).catch(() => {});
+                  }
+                } catch (e) {}
+              }).catch(() => {});
+            } else if (
+              String(method).toUpperCase() === "POST" &&
+              url.indexOf("/json/messages/flags/narrow") !== -1
+            ) {
+              promise.then((resp) => {
+                try {
+                  if (resp && resp.ok) {
+                    const bridge = nativeBridge();
+                    if (bridge && typeof bridge.onNarrowMessagesRead === "function") {
+                      bridge.onNarrowMessagesRead();
+                    }
+                  }
+                } catch (e) {}
+              }).catch(() => {});
+            }
+          }
+          return promise;
         };
         wrappedFetch.__zulipHooked = true;
         window.fetch = wrappedFetch;
@@ -223,8 +296,34 @@
           return origOpen.apply(this, arguments);
         };
         XMLHttpRequest.prototype.send = function (body) {
-          if (body != null && this.__zulipUrl) {
-            inspectApiPayload(this.__zulipMethod, this.__zulipUrl, body);
+          const reqUrl = String(this.__zulipUrl || "");
+          if (body != null && reqUrl) {
+            inspectApiPayload(this.__zulipMethod, reqUrl, body);
+          }
+          if (reqUrl.indexOf("/json/events") !== -1 && !this.__zulipEventsListenerAttached) {
+            this.__zulipEventsListenerAttached = true;
+            this.addEventListener("load", () => {
+              try {
+                if (this.status >= 200 && this.status < 300 && typeof this.responseText === "string") {
+                  inspectEventsResponseText(this.responseText);
+                }
+              } catch (e) {}
+            });
+          } else if (
+            reqUrl.indexOf("/json/messages/flags/narrow") !== -1 &&
+            !this.__zulipNarrowFlagsListenerAttached
+          ) {
+            this.__zulipNarrowFlagsListenerAttached = true;
+            this.addEventListener("load", () => {
+              try {
+                if (this.status >= 200 && this.status < 300) {
+                  const bridge = nativeBridge();
+                  if (bridge && typeof bridge.onNarrowMessagesRead === "function") {
+                    bridge.onNarrowMessagesRead();
+                  }
+                }
+              } catch (e) {}
+            });
           }
           return origSend.apply(this, arguments);
         };

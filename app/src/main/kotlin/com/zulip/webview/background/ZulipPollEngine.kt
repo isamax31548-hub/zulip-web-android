@@ -3,6 +3,7 @@ package com.zulip.webview.background
 import android.content.Context
 import android.net.ConnectivityManager
 import android.net.NetworkCapabilities
+import com.zulip.webview.updater.AppUpdater
 import org.json.JSONArray
 import org.json.JSONObject
 import java.util.concurrent.locks.ReentrantLock
@@ -15,6 +16,35 @@ data class PollOutcome(
 
 object ZulipPollEngine {
     private val lock = ReentrantLock()
+    private const val ACTIVE_RECONCILE_INTERVAL_MS = 3L * 60L * 1000L
+
+    @Volatile
+    private var lastActiveReconcileEpochMs: Long = 0L
+
+    fun reconcileActiveNotifications(context: Context): Int {
+        val appContext = context.applicationContext
+        val session = BackgroundSyncPrefs.getSession(appContext)
+        val serverUrl = session.serverUrl
+        val userId = session.userId
+        if (serverUrl.isNullOrBlank() || userId <= 0) return 0
+
+        val fastCheckRenderer = NativeNotificationRenderer(appContext)
+        if (!fastCheckRenderer.hasActiveNotificationsForAccount(serverUrl, userId)) {
+            return 0
+        }
+
+        return lock.withLock {
+            val settings = BackgroundSyncPrefs.getSettings(appContext)
+            if (checkNetwork(appContext, settings.wifiOnly) != null) return@withLock 0
+
+            val api = ZulipSessionApiClient(appContext)
+            val cookie = api.getWebViewCookieHeader(serverUrl)
+            if (!ZulipSessionApiClient.hasSessionCookie(cookie)) return@withLock 0
+
+            val renderer = NativeNotificationRenderer(appContext)
+            reconcileActiveWithApi(serverUrl, userId, api, renderer)
+        }
+    }
 
     fun runPoll(context: Context, force: Boolean = false): PollOutcome = lock.withLock {
         val appContext = context.applicationContext
@@ -102,11 +132,13 @@ object ZulipPollEngine {
         }
 
         var queueId = state.queueId
+        var freshlyRegistered = false
         if (queueId == null) {
             when (val reg = api.registerQueue(BackgroundSyncPrefs.getSession(appContext))) {
                 is RegisterResult.Success -> {
                     applySnapshot(state, reg)
                     queueId = reg.queueId
+                    freshlyRegistered = true
                 }
                 is RegisterResult.Unauthorized -> {
                     handleLoggedOut(appContext, stateStore, renderer)
@@ -119,6 +151,10 @@ object ZulipPollEngine {
                     return PollOutcome("network_error", 0)
                 }
             }
+        }
+
+        if (freshlyRegistered) {
+            reconcileActiveWithApi(serverUrl, selfUserId, api, renderer)
         }
 
         var totalNotified = 0
@@ -140,6 +176,16 @@ object ZulipPollEngine {
                 totalNotified = outcome.first
                 anyActivity = outcome.second
                 summary = if (totalNotified > 0) "notified:$totalNotified" else "ok"
+
+                val now = System.currentTimeMillis()
+                if (!freshlyRegistered &&
+                    now - lastActiveReconcileEpochMs >= ACTIVE_RECONCILE_INTERVAL_MS &&
+                    renderer.hasActiveNotificationsForAccount(serverUrl, selfUserId)
+                ) {
+                    if (reconcileActiveWithApi(serverUrl, selfUserId, api, renderer) > 0) {
+                        anyActivity = true
+                    }
+                }
             }
 
             is EventsResult.QueueExpired -> {
@@ -189,6 +235,7 @@ object ZulipPollEngine {
         )
 
         if (!force) {
+            AppUpdater.maybeRunBackgroundCheck(appContext)
             ZulipBackgroundScheduler.scheduleNext(appContext)
         }
         return PollOutcome(summary, totalNotified)
@@ -241,7 +288,28 @@ object ZulipPollEngine {
         state.alertWords.addAll(reg.alertWords)
     }
 
-    private fun processEvents(
+    private fun reconcileActiveWithApi(
+        serverUrl: String,
+        selfUserId: Int,
+        api: ZulipSessionApiClient,
+        renderer: NativeNotificationRenderer,
+    ): Int {
+        val activeIds = renderer.getActiveMessageIdsForAccount(serverUrl, selfUserId)
+        if (activeIds.isEmpty()) return 0
+        val readOrDeleted = api.findReadOrDeletedMessageIds(serverUrl, activeIds) ?: return 0
+        lastActiveReconcileEpochMs = System.currentTimeMillis()
+        if (readOrDeleted.isNotEmpty()) {
+            renderer.removeReadNotifications(
+                realmUrl = serverUrl,
+                userId = selfUserId,
+                readMessageIds = readOrDeleted,
+                readAll = false,
+            )
+        }
+        return readOrDeleted.size
+    }
+
+    internal fun processEvents(
         serverUrl: String,
         selfUserId: Int,
         state: AccountSyncState,
@@ -253,7 +321,8 @@ object ZulipPollEngine {
     ): Pair<Int, Boolean> {
         var notified = 0
         var activity = false
-        val readIdsToCancel = mutableSetOf<Int>()
+        val readIdsToCancel = LinkedHashSet<Int>()
+        val pendingMessages = LinkedHashMap<Int, ZulipMessage>()
         var readAll = false
 
         for (event in events) {
@@ -269,36 +338,63 @@ object ZulipPollEngine {
                     if (msg.id > prevLastSeen) {
                         state.lastSeenMessageId = msg.id
                     }
-                    if (ZulipNotificationFilter.shouldNotify(msg, state, settings.notifFilterMode)) {
-                        if (renderer.showMessageNotification(
-                                serverUrl = serverUrl,
-                                selfUserId = selfUserId,
-                                state = state,
-                                message = msg,
-                                cookieHeader = cookieHeader,
-                                downloadAvatars = settings.downloadAvatars,
-                            )
-                        ) {
-                            notified++
-                            activity = true
-                        }
+                    if ("read" !in msg.flags) {
+                        pendingMessages[msg.id] = msg
                     }
                 }
 
                 "update_message_flags" -> {
-                    if (event.optString("op") == "add" && event.optString("flag") == "read") {
+                    val op = event.optString("op")
+                    val flag = event.optString("flag")
+                    if (op == "add" && flag == "read") {
                         if (event.optBoolean("all", false)) {
                             readAll = true
+                            pendingMessages.clear()
+                            readIdsToCancel.clear()
                             activity = true
                         } else {
                             val arr = event.optJSONArray("messages")
                             if (arr != null) {
                                 for (i in 0 until arr.length()) {
-                                    readIdsToCancel.add(arr.getInt(i))
+                                    val id = arr.optInt(i, -1)
+                                    if (id > 0) {
+                                        pendingMessages.remove(id)
+                                        readIdsToCancel.add(id)
+                                    }
                                 }
                                 if (arr.length() > 0) activity = true
                             }
                         }
+                    } else if (op == "remove" && flag == "read" && !readAll) {
+                        val arr = event.optJSONArray("messages")
+                        if (arr != null) {
+                            for (i in 0 until arr.length()) {
+                                val id = arr.optInt(i, -1)
+                                if (id > 0) {
+                                    readIdsToCancel.remove(id)
+                                }
+                            }
+                        }
+                    }
+                }
+
+                "delete_message" -> {
+                    val idsArr = event.optJSONArray("message_ids")
+                    if (idsArr != null) {
+                        for (i in 0 until idsArr.length()) {
+                            val id = idsArr.optInt(i, -1)
+                            if (id > 0) {
+                                pendingMessages.remove(id)
+                                readIdsToCancel.add(id)
+                                activity = true
+                            }
+                        }
+                    }
+                    val singleId = event.optInt("message_id", -1)
+                    if (singleId > 0) {
+                        pendingMessages.remove(singleId)
+                        readIdsToCancel.add(singleId)
+                        activity = true
                     }
                 }
 
@@ -320,6 +416,23 @@ object ZulipPollEngine {
             )
         }
 
+        for (msg in pendingMessages.values) {
+            if (ZulipNotificationFilter.shouldNotify(msg, state, settings.notifFilterMode)) {
+                if (renderer.showMessageNotification(
+                        serverUrl = serverUrl,
+                        selfUserId = selfUserId,
+                        state = state,
+                        message = msg,
+                        cookieHeader = cookieHeader,
+                        downloadAvatars = settings.downloadAvatars,
+                    )
+                ) {
+                    notified++
+                    activity = true
+                }
+            }
+        }
+
         return notified to activity
     }
 
@@ -332,32 +445,16 @@ object ZulipPollEngine {
         api: ZulipSessionApiClient,
         renderer: NativeNotificationRenderer,
     ): Pair<Int, Boolean> {
-        val activeLastIds = renderer.getActiveLastMessageIdsForAccount(serverUrl, selfUserId)
-        val lastSeen = state.lastSeenMessageId ?: return 0 to false
-        val anchor = (activeLastIds.values + listOf(lastSeen)).minOrNull() ?: lastSeen
-
-        val res = api.fetchUnreadMessagesAfter(serverUrl, anchor, selfUserId)
-        if (res !is MessagesResult.Success) return 0 to false
-
-        val unreadIds = res.messages.map { it.id }.toSet()
-        val maxReturnedId = res.messages.maxOfOrNull { it.id } ?: anchor
-
-        if (activeLastIds.isNotEmpty()) {
-            val readActiveIds = activeLastIds.values.filter { activeId ->
-                activeId !in unreadIds && (res.foundNewest || activeId <= maxReturnedId)
-            }.toSet()
-            if (readActiveIds.isNotEmpty()) {
-                renderer.removeReadNotifications(
-                    realmUrl = serverUrl,
-                    userId = selfUserId,
-                    readMessageIds = readActiveIds,
-                    readAll = false,
-                )
-            }
+        var activity = false
+        if (reconcileActiveWithApi(serverUrl, selfUserId, api, renderer) > 0) {
+            activity = true
         }
 
+        val lastSeen = state.lastSeenMessageId ?: return 0 to activity
+        val res = api.fetchUnreadMessagesAfter(serverUrl, lastSeen + 1, selfUserId)
+        if (res !is MessagesResult.Success) return 0 to activity
+
         var notified = 0
-        var activity = false
         for (msg in res.messages) {
             if (msg.id <= lastSeen) continue
             if (msg.id > (state.lastSeenMessageId ?: 0)) {

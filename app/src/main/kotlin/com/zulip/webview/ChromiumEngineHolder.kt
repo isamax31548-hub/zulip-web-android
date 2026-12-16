@@ -27,6 +27,8 @@ object ChromiumEngineHolder {
         fun onBridgePageMeta(url: String, csrfToken: String, isChatUi: Boolean)
         fun onBridgeCookiesUpdated(serverUrl: String, cookieHeader: String, csrfCookie: String)
         fun onBridgeMessagesRead(messagesJson: String)
+        fun onBridgeAllMessagesRead()
+        fun onBridgeNarrowMessagesRead()
         fun onBridgeOpenSettings()
         fun onBridgeOpenExternalUrl(url: String)
         fun onBridgeDownloadUrl(url: String)

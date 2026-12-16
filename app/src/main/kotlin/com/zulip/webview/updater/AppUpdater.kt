@@ -1,8 +1,12 @@
 package com.zulip.webview.updater
 
+import android.annotation.SuppressLint
 import android.app.Activity
+import android.app.PendingIntent
 import android.content.Context
 import android.content.Intent
+import android.net.ConnectivityManager
+import android.net.NetworkCapabilities
 import android.provider.Settings
 import android.view.Gravity
 import android.widget.LinearLayout
@@ -11,10 +15,16 @@ import android.widget.TextView
 import android.widget.Toast
 import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.app.AppCompatActivity
+import androidx.core.app.NotificationChannelCompat
+import androidx.core.app.NotificationCompat
+import androidx.core.app.NotificationManagerCompat
 import androidx.core.content.FileProvider
 import androidx.core.content.pm.PackageInfoCompat
 import androidx.core.net.toUri
+import com.zulip.webview.MainActivity
+import com.zulip.webview.R
 import com.zulip.webview.background.BackgroundSyncPrefs
+import com.zulip.webview.background.NativeNotificationRenderer
 import org.json.JSONObject
 import java.io.ByteArrayOutputStream
 import java.io.File
@@ -27,13 +37,22 @@ import java.security.MessageDigest
 import java.util.Locale
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.locks.ReentrantLock
+import kotlin.concurrent.withLock
 
 object AppUpdater {
     private const val CONNECT_TIMEOUT_MS = 8_000
     private const val READ_TIMEOUT_MS = 10_000
     private const val DOWNLOAD_READ_TIMEOUT_MS = 30_000
-    private const val CHECK_INTERVAL_MS = 24L * 60L * 60L * 1000L
+    const val CHECK_INTERVAL_MS = 24L * 60L * 60L * 1000L
     private const val MAX_REDIRECTS = 6
+
+    const val UPDATE_CHANNEL_ID = "app-updates"
+    const val UPDATE_NOTIFICATION_ID = 0x0050D47E
+    const val UPDATE_NOTIFICATION_TAG = "zulip_app_update"
+    const val EXTRA_OPEN_UPDATE_DIALOG = "openUpdateDialog"
+
+    private val checkLock = ReentrantLock()
 
     private val SLUG_REGEX = Regex("""^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$""")
     private val SHA256_REGEX = Regex("""(?i)\bsha256\s*:\s*([0-9a-f]{64})\b""")
@@ -48,7 +67,43 @@ object AppUpdater {
         val apkSizeBytes: Long,
         val sha256Hex: String?,
         val notes: String,
-    )
+    ) {
+        fun toJson(): JSONObject = JSONObject().apply {
+            put("tagName", tagName)
+            put("versionName", versionName)
+            put("releaseVersionCode", releaseVersionCode ?: JSONObject.NULL)
+            put("apkUrl", apkUrl)
+            put("apkName", apkName)
+            put("apkSizeBytes", apkSizeBytes)
+            put("sha256Hex", sha256Hex ?: JSONObject.NULL)
+            put("notes", notes)
+        }
+
+        companion object {
+            fun fromJson(jsonText: String?): ReleaseInfo? {
+                if (jsonText.isNullOrBlank()) return null
+                return try {
+                    val obj = JSONObject(jsonText)
+                    val tagName = obj.optString("tagName", "").trim()
+                    val apkUrl = obj.optString("apkUrl", "").trim()
+                    val apkName = obj.optString("apkName", "").trim()
+                    if (tagName.isEmpty() || apkUrl.isEmpty() || apkName.isEmpty()) return null
+                    ReleaseInfo(
+                        tagName = tagName,
+                        versionName = obj.optString("versionName", cleanVersion(tagName)),
+                        releaseVersionCode = if (obj.isNull("releaseVersionCode")) null else obj.optInt("releaseVersionCode").takeIf { it > 0 },
+                        apkUrl = apkUrl,
+                        apkName = apkName,
+                        apkSizeBytes = obj.optLong("apkSizeBytes", 0L),
+                        sha256Hex = if (obj.isNull("sha256Hex")) null else obj.optString("sha256Hex", "").ifEmpty { null },
+                        notes = obj.optString("notes", ""),
+                    )
+                } catch (_: Exception) {
+                    null
+                }
+            }
+        }
+    }
 
     sealed class CheckResult {
         data class UpdateAvailable(val release: ReleaseInfo) : CheckResult()
@@ -172,8 +227,9 @@ object AppUpdater {
         return nowMs - prefs.lastCheckEpochMs >= CHECK_INTERVAL_MS
     }
 
-    fun checkLatestRelease(context: Context, repoOverride: String? = null): CheckResult {
-        val prefs = BackgroundSyncPrefs.getUpdatePrefs(context)
+    fun checkLatestRelease(context: Context, repoOverride: String? = null): CheckResult = checkLock.withLock {
+        val appContext = context.applicationContext
+        val prefs = BackgroundSyncPrefs.getUpdatePrefs(appContext)
         val slug = normalizeRepoSlug(repoOverride ?: prefs.githubRepo)
             ?: return CheckResult.Error("Некорректный адрес GitHub-репозитория")
 
@@ -189,21 +245,23 @@ object AppUpdater {
             try {
                 val code = conn.responseCode
                 if (code == 404) {
-                    BackgroundSyncPrefs.recordUpdateCheckTime(context)
+                    BackgroundSyncPrefs.recordUpdateCheckTime(appContext)
                     return CheckResult.NoReleasesYet
                 }
                 if (code !in 200..299) {
                     return CheckResult.Error("HTTP $code")
                 }
                 val bodyText = conn.inputStream.use { readUtf8(it) }
-                BackgroundSyncPrefs.recordUpdateCheckTime(context)
+                BackgroundSyncPrefs.recordUpdateCheckTime(appContext)
                 val release = parseReleaseJson(bodyText)
                     ?: return CheckResult.NoReleasesYet
 
-                val (installedName, installedCode) = getInstalledVersion(context)
+                val (installedName, installedCode) = getInstalledVersion(appContext)
                 if (isNewerVersion(installedName, installedCode, release.tagName, release.releaseVersionCode)) {
+                    BackgroundSyncPrefs.setPendingUpdateReleaseJson(appContext, release.toJson().toString())
                     CheckResult.UpdateAvailable(release)
                 } else {
+                    clearPendingReleaseState(appContext)
                     CheckResult.UpToDate(installedName)
                 }
             } finally {
@@ -211,6 +269,139 @@ object AppUpdater {
             }
         } catch (e: Exception) {
             CheckResult.Error(e.localizedMessage ?: e.javaClass.simpleName)
+        }
+    }
+
+    fun getValidPendingRelease(context: Context): ReleaseInfo? {
+        val appContext = context.applicationContext
+        val prefs = BackgroundSyncPrefs.getUpdatePrefs(appContext)
+        val pending = ReleaseInfo.fromJson(prefs.pendingReleaseJson) ?: return null
+        val (installedName, installedCode) = getInstalledVersion(appContext)
+        return if (isNewerVersion(installedName, installedCode, pending.tagName, pending.releaseVersionCode)) {
+            pending
+        } else {
+            clearPendingReleaseState(appContext)
+            null
+        }
+    }
+
+    private fun clearPendingReleaseState(context: Context) {
+        val appContext = context.applicationContext
+        BackgroundSyncPrefs.setPendingUpdateReleaseJson(appContext, null)
+        BackgroundSyncPrefs.setLastNotifiedUpdateTag(appContext, null)
+        cancelUpdateNotification(appContext)
+    }
+
+    fun maybeRunBackgroundCheck(
+        context: Context,
+        nowMs: Long = System.currentTimeMillis(),
+    ): CheckResult? {
+        val appContext = context.applicationContext
+        getValidPendingRelease(appContext)
+        val prefs = BackgroundSyncPrefs.getUpdatePrefs(appContext)
+        if (!shouldAutoCheckNow(prefs, nowMs)) return null
+        if (!hasInternetConnection(appContext)) return null
+
+        val result = checkLatestRelease(appContext)
+        if (result is CheckResult.UpdateAvailable) {
+            val latestPrefs = BackgroundSyncPrefs.getUpdatePrefs(appContext)
+            val status = BackgroundSyncPrefs.getStatus(appContext)
+            if (result.release.tagName != latestPrefs.skippedTag &&
+                result.release.tagName != latestPrefs.lastNotifiedTag &&
+                !status.isAppInForeground
+            ) {
+                if (showUpdateNotification(appContext, result.release)) {
+                    BackgroundSyncPrefs.setLastNotifiedUpdateTag(appContext, result.release.tagName)
+                }
+            }
+        }
+        return result
+    }
+
+    private fun hasInternetConnection(context: Context): Boolean {
+        val cm = context.getSystemService(ConnectivityManager::class.java) ?: return false
+        val network = cm.activeNetwork ?: return false
+        val caps = cm.getNetworkCapabilities(network) ?: return false
+        return caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+    }
+
+    private fun ensureUpdateChannel(context: Context) {
+        val manager = NotificationManagerCompat.from(context)
+        if (manager.getNotificationChannelCompat(UPDATE_CHANNEL_ID) != null) return
+        val channel = NotificationChannelCompat.Builder(
+            UPDATE_CHANNEL_ID,
+            NotificationManagerCompat.IMPORTANCE_DEFAULT,
+        )
+            .setName("Обновления приложения")
+            .setDescription("Уведомления о выходе новых версий Zulip Web на GitHub")
+            .build()
+        manager.createNotificationChannel(channel)
+    }
+
+    @SuppressLint("MissingPermission")
+    fun showUpdateNotification(context: Context, release: ReleaseInfo): Boolean {
+        val appContext = context.applicationContext
+        if (!NativeNotificationRenderer(appContext).hasNotificationPermission()) return false
+        ensureUpdateChannel(appContext)
+
+        val sizePart = if (release.apkSizeBytes > 0L) {
+            String.format(Locale.getDefault(), " (%.1f МБ)", release.apkSizeBytes / (1024.0 * 1024.0))
+        } else {
+            ""
+        }
+        val shortText = "Нажмите, чтобы скачать и установить обновление$sizePart"
+        val notesPreview = release.notes
+            .lineSequence()
+            .filterNot {
+                it.trim().startsWith("sha256:", ignoreCase = true) ||
+                    it.trim().startsWith("versionCode:", ignoreCase = true)
+            }
+            .joinToString("\n")
+            .trim()
+            .take(300)
+        val bigText = if (notesPreview.isNotEmpty()) "$shortText\n\n$notesPreview" else shortText
+
+        val openIntent = Intent(appContext, MainActivity::class.java).apply {
+            flags = Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_NEW_TASK
+            putExtra(EXTRA_OPEN_UPDATE_DIALOG, true)
+        }
+        val contentIntent = PendingIntent.getActivity(
+            appContext,
+            UPDATE_NOTIFICATION_ID,
+            openIntent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+        )
+
+        val notification = NotificationCompat.Builder(appContext, UPDATE_CHANNEL_ID)
+            .setSmallIcon(R.drawable.zulip_notification)
+            .setColor(NativeNotificationRenderer.ZULIP_BRAND_COLOR)
+            .setAutoCancel(true)
+            .setOnlyAlertOnce(true)
+            .setContentTitle("Доступно обновление Zulip Web ${release.versionName}")
+            .setContentText(shortText)
+            .setStyle(NotificationCompat.BigTextStyle().bigText(bigText))
+            .setContentIntent(contentIntent)
+            .build()
+
+        return try {
+            NotificationManagerCompat.from(appContext).notify(
+                UPDATE_NOTIFICATION_TAG,
+                UPDATE_NOTIFICATION_ID,
+                notification,
+            )
+            true
+        } catch (_: Throwable) {
+            false
+        }
+    }
+
+    fun cancelUpdateNotification(context: Context) {
+        try {
+            NotificationManagerCompat.from(context.applicationContext).cancel(
+                UPDATE_NOTIFICATION_TAG,
+                UPDATE_NOTIFICATION_ID,
+            )
+        } catch (_: Throwable) {
         }
     }
 
@@ -402,13 +593,16 @@ object AppUpdateUi {
             .setTitle("Обновление Zulip Web")
             .setMessage(message)
             .setPositiveButton("Обновить") { _, _ ->
+                AppUpdater.cancelUpdateNotification(activity.applicationContext)
                 startDownloadDialog(activity, release, onStartInstall)
             }
             .setNegativeButton("Позже", null)
 
         if (allowSkip) {
             builder.setNeutralButton("Пропустить") { _, _ ->
-                BackgroundSyncPrefs.setSkippedUpdateTag(activity.applicationContext, release.tagName)
+                val appCtx = activity.applicationContext
+                BackgroundSyncPrefs.setSkippedUpdateTag(appCtx, release.tagName)
+                AppUpdater.cancelUpdateNotification(appCtx)
             }
         }
 

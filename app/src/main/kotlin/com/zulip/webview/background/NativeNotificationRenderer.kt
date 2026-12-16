@@ -11,6 +11,7 @@ import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.os.PowerManager
+import android.service.notification.StatusBarNotification
 import androidx.core.app.NotificationChannelCompat
 import androidx.core.app.NotificationCompat
 import androidx.core.app.NotificationManagerCompat
@@ -20,25 +21,38 @@ import androidx.core.graphics.drawable.IconCompat
 import androidx.core.net.toUri
 import com.zulip.webview.MainActivity
 import com.zulip.webview.R
+import org.json.JSONArray
+import org.json.JSONObject
 import java.io.ByteArrayOutputStream
 import java.io.File
 import java.net.HttpURLConnection
 import java.net.URL
 import java.security.MessageDigest
 import java.util.Locale
+import java.util.concurrent.locks.ReentrantLock
+import kotlin.concurrent.withLock
 
 class NativeNotificationRenderer(private val context: Context) {
     companion object {
         const val CHANNEL_ID = "messages-4"
         const val NOTIFICATION_ID = 0x00C0FFEE
+        const val EXTRA_ACCOUNT_KEY = "zulipAccountKey"
         const val EXTRA_LAST_MESSAGE_ID = "lastZulipMessageId"
+        const val EXTRA_MESSAGE_IDS = "zulipMessageIds"
         const val EXTRA_ZULIP_MESSAGE_ID = "zulipMessageId"
         const val EXTRA_NARROW_HASH = "zulipNarrowHash"
         const val ZULIP_BRAND_COLOR = 0xFF6492FE.toInt()
         val VIBRATION_PATTERN = longArrayOf(0, 125, 100, 450)
         private const val AVATAR_TTL_MS = 24L * 60L * 60L * 1000L
+        private const val ACTIVE_REGISTRY_FILE = "zulip_active_notifications.json"
+        private val registryLock = ReentrantLock()
 
         fun accountKeyForNotif(realmUrl: String, userId: Int): String = "$realmUrl|$userId"
+
+        fun isConversationTagForAccount(tag: String?, groupKey: String): Boolean {
+            if (tag.isNullOrEmpty() || tag == groupKey) return false
+            return tag.startsWith("$groupKey|")
+        }
 
         fun conversationKeyForMessage(
             realmUrl: String,
@@ -63,6 +77,120 @@ class NativeNotificationRenderer(private val context: Context) {
                 .appendQueryParameter("hash", narrowHash)
                 .build()
         }
+
+        internal fun parseMessageIdsCsv(raw: String?): List<Int> {
+            if (raw.isNullOrBlank()) return emptyList()
+            return raw.split(',').mapNotNull { it.trim().toIntOrNull() }
+        }
+    }
+
+    private fun registryFile(): File =
+        File(context.applicationContext.noBackupFilesDir, ACTIVE_REGISTRY_FILE)
+
+    private fun loadRegistryLocked(): MutableMap<String, List<Int>> {
+        val file = registryFile()
+        if (!file.exists() || !file.isFile) return LinkedHashMap()
+        return try {
+            val text = file.readText(Charsets.UTF_8)
+            if (text.isBlank()) return LinkedHashMap()
+            val obj = JSONObject(text)
+            val map = LinkedHashMap<String, List<Int>>()
+            val keys = obj.keys()
+            while (keys.hasNext()) {
+                val tag = keys.next()
+                val arr = obj.optJSONArray(tag) ?: continue
+                val ids = ArrayList<Int>(arr.length())
+                for (i in 0 until arr.length()) {
+                    val id = arr.optInt(i, -1)
+                    if (id > 0) ids.add(id)
+                }
+                if (ids.isNotEmpty()) {
+                    map[tag] = ids
+                }
+            }
+            map
+        } catch (_: Exception) {
+            LinkedHashMap()
+        }
+    }
+
+    private fun saveRegistryLocked(map: Map<String, List<Int>>) {
+        val file = registryFile()
+        try {
+            if (map.isEmpty()) {
+                file.delete()
+                return
+            }
+            file.parentFile?.mkdirs()
+            val obj = JSONObject()
+            for ((tag, ids) in map) {
+                if (ids.isNotEmpty()) {
+                    val arr = JSONArray()
+                    ids.forEach { arr.put(it) }
+                    obj.put(tag, arr)
+                }
+            }
+            val tmp = File(file.parentFile, "${file.name}.tmp")
+            tmp.writeText(obj.toString(), Charsets.UTF_8)
+            if (!tmp.renameTo(file)) {
+                file.writeText(obj.toString(), Charsets.UTF_8)
+                tmp.delete()
+            }
+        } catch (_: Exception) {
+        }
+    }
+
+    private fun recordConversationIds(conversationKey: String, messageIds: List<Int>) {
+        registryLock.withLock {
+            val map = loadRegistryLocked()
+            if (messageIds.isEmpty()) {
+                map.remove(conversationKey)
+            } else {
+                map[conversationKey] = messageIds.distinct()
+            }
+            saveRegistryLocked(map)
+        }
+    }
+
+    private fun isMatchingAccountConversationSbn(
+        sbn: StatusBarNotification,
+        groupKey: String,
+    ): Boolean {
+        if (sbn.id != NOTIFICATION_ID) return false
+        val tag = sbn.tag ?: return false
+        if (tag == groupKey) return false
+        if (isConversationTagForAccount(tag, groupKey)) return true
+        val extrasAccount = sbn.notification.extras?.getString(EXTRA_ACCOUNT_KEY)
+        if (extrasAccount == groupKey) return true
+        return sbn.notification.group == groupKey
+    }
+
+    private fun extractMessageIdsFromSbn(
+        sbn: StatusBarNotification,
+        registryFallback: List<Int>?,
+    ): List<Int> {
+        val style = try {
+            NotificationCompat.MessagingStyle.extractMessagingStyleFromNotification(sbn.notification)
+        } catch (_: Throwable) {
+            null
+        }
+        val fromStyle = style?.messages
+            ?.mapNotNull { it.extras.getString(EXTRA_ZULIP_MESSAGE_ID)?.toIntOrNull() }
+            .orEmpty()
+        if (fromStyle.isNotEmpty()) return fromStyle.distinct()
+
+        val fromCsv = parseMessageIdsCsv(sbn.notification.extras?.getString(EXTRA_MESSAGE_IDS))
+        if (fromCsv.isNotEmpty()) return fromCsv.distinct()
+
+        val lastId = sbn.notification.extras?.getString(EXTRA_LAST_MESSAGE_ID)?.toIntOrNull()
+        if (lastId != null) {
+            return if (!registryFallback.isNullOrEmpty()) {
+                (registryFallback + lastId).distinct()
+            } else {
+                listOf(lastId)
+            }
+        }
+        return registryFallback.orEmpty()
     }
 
     fun hasNotificationPermission(): Boolean {
@@ -95,6 +223,57 @@ class NativeNotificationRenderer(private val context: Context) {
         manager.createNotificationChannel(channel)
     }
 
+    fun getActiveMessageIdsForAccount(realmUrl: String, userId: Int): Set<Int> {
+        val groupKey = accountKeyForNotif(realmUrl, userId)
+        val manager = NotificationManagerCompat.from(context)
+        val activeList = try {
+            manager.activeNotifications
+        } catch (_: Throwable) {
+            null
+        }
+
+        return registryLock.withLock {
+            val registry = loadRegistryLocked()
+            if (activeList == null) {
+                return@withLock registry.entries
+                    .filter { isConversationTagForAccount(it.key, groupKey) }
+                    .flatMap { it.value }
+                    .toSet()
+            }
+
+            val seenTags = HashSet<String>()
+            val ids = LinkedHashSet<Int>()
+            var registryChanged = false
+
+            for (sbn in activeList) {
+                if (!isMatchingAccountConversationSbn(sbn, groupKey)) continue
+                val tag = sbn.tag ?: continue
+                seenTags.add(tag)
+                val extracted = extractMessageIdsFromSbn(sbn, registry[tag])
+                ids.addAll(extracted)
+                if (extracted.isNotEmpty() && registry[tag] != extracted) {
+                    registry[tag] = extracted
+                    registryChanged = true
+                }
+            }
+
+            val staleTags = registry.keys.filter {
+                isConversationTagForAccount(it, groupKey) && it !in seenTags
+            }
+            if (staleTags.isNotEmpty()) {
+                staleTags.forEach { registry.remove(it) }
+                registryChanged = true
+            }
+            if (registryChanged) {
+                saveRegistryLocked(registry)
+            }
+            ids
+        }
+    }
+
+    fun hasActiveNotificationsForAccount(realmUrl: String, userId: Int): Boolean =
+        getActiveMessageIdsForAccount(realmUrl, userId).isNotEmpty()
+
     fun getActiveLastMessageIdsForAccount(realmUrl: String, userId: Int): Map<String, Int> {
         val groupKey = accountKeyForNotif(realmUrl, userId)
         val manager = NotificationManagerCompat.from(context)
@@ -102,17 +281,41 @@ class NativeNotificationRenderer(private val context: Context) {
         val active = try {
             manager.activeNotifications
         } catch (_: Throwable) {
-            return emptyMap()
+            null
         }
-        for (sbn in active) {
-            val tag = sbn.tag ?: continue
-            if (tag == groupKey) continue
-            if (sbn.notification.group != groupKey) continue
-            val lastIdStr = sbn.notification.extras?.getString(EXTRA_LAST_MESSAGE_ID) ?: continue
-            val lastId = lastIdStr.toIntOrNull() ?: continue
-            result[tag] = lastId
+        val registrySnapshot = registryLock.withLock { loadRegistryLocked() }
+        if (active != null) {
+            for (sbn in active) {
+                if (!isMatchingAccountConversationSbn(sbn, groupKey)) continue
+                val tag = sbn.tag ?: continue
+                val ids = extractMessageIdsFromSbn(sbn, registrySnapshot[tag])
+                val lastId = ids.lastOrNull() ?: continue
+                result[tag] = lastId
+            }
+        } else {
+            for ((tag, ids) in registrySnapshot) {
+                if (!isConversationTagForAccount(tag, groupKey)) continue
+                val lastId = ids.lastOrNull() ?: continue
+                result[tag] = lastId
+            }
         }
         return result
+    }
+
+    private fun buildConversationPendingIntent(
+        conversationKey: String,
+        narrowHash: String,
+    ): PendingIntent {
+        val intentUri = buildDeepLinkUri(narrowHash)
+        return PendingIntent.getActivity(
+            context,
+            conversationKey.hashCode(),
+            Intent(Intent.ACTION_VIEW, intentUri, context, MainActivity::class.java).apply {
+                flags = Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_NEW_TASK
+                putExtra(EXTRA_NARROW_HASH, narrowHash)
+            },
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+        )
     }
 
     @SuppressLint("MissingPermission")
@@ -132,12 +335,18 @@ class NativeNotificationRenderer(private val context: Context) {
         val conversationKey = conversationKeyForMessage(serverUrl, selfUserId, message)
 
         val existingSbn = try {
-            manager.activeNotifications.firstOrNull { it.tag == conversationKey }
+            manager.activeNotifications.firstOrNull {
+                it.id == NOTIFICATION_ID && it.tag == conversationKey
+            }
         } catch (_: Throwable) {
             null
         }
         val existingStyle = existingSbn?.let {
-            NotificationCompat.MessagingStyle.extractMessagingStyleFromNotification(it.notification)
+            try {
+                NotificationCompat.MessagingStyle.extractMessagingStyleFromNotification(it.notification)
+            } catch (_: Throwable) {
+                null
+            }
         }
 
         if (existingStyle != null) {
@@ -200,6 +409,7 @@ class NativeNotificationRenderer(private val context: Context) {
 
         val plainText = ZulipNotificationFilter.htmlToPlaintext(message.contentHtml)
             .ifEmpty { "Новое сообщение" }
+        val messageNarrowHash = ZulipWebUrlCodec.buildNarrowHash(message, selfUserId)
 
         val newStyleMsg = NotificationCompat.MessagingStyle.Message(
             plainText,
@@ -207,24 +417,26 @@ class NativeNotificationRenderer(private val context: Context) {
             senderPerson,
         ).apply {
             extras.putString(EXTRA_ZULIP_MESSAGE_ID, message.id.toString())
+            extras.putString(EXTRA_NARROW_HASH, messageNarrowHash)
         }
         style.addMessage(newStyleMsg)
 
+        val allMessageIds = style.messages
+            .mapNotNull { it.extras.getString(EXTRA_ZULIP_MESSAGE_ID)?.toIntOrNull() }
+            .ifEmpty { listOf(message.id) }
+            .distinct()
+
         val anchorMsg = message.copy(id = firstMessageId)
-        val narrowHash = ZulipWebUrlCodec.buildNarrowHash(anchorMsg, selfUserId)
-        val intentUri = buildDeepLinkUri(narrowHash)
-        val contentIntent = PendingIntent.getActivity(
-            context,
-            conversationKey.hashCode(),
-            Intent(Intent.ACTION_VIEW, intentUri, context, MainActivity::class.java).apply {
-                flags = Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_NEW_TASK
-                putExtra(EXTRA_NARROW_HASH, narrowHash)
-            },
-            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
-        )
+        val narrowHash = existingStyle?.messages?.firstOrNull()
+            ?.extras?.getString(EXTRA_NARROW_HASH)
+            ?.takeIf { it.isNotBlank() }
+            ?: ZulipWebUrlCodec.buildNarrowHash(anchorMsg, selfUserId)
+        val contentIntent = buildConversationPendingIntent(conversationKey, narrowHash)
 
         val extras = Bundle().apply {
+            putString(EXTRA_ACCOUNT_KEY, groupKey)
             putString(EXTRA_LAST_MESSAGE_ID, message.id.toString())
+            putString(EXTRA_MESSAGE_IDS, allMessageIds.joinToString(","))
         }
 
         val notification = NotificationCompat.Builder(context, CHANNEL_ID)
@@ -234,12 +446,13 @@ class NativeNotificationRenderer(private val context: Context) {
             .setGroup(groupKey)
             .setStyle(style)
             .setNumber(style.messages.size)
-            .setExtras(extras)
+            .addExtras(extras)
             .setContentIntent(contentIntent)
             .build()
 
         return try {
             manager.notify(conversationKey, NOTIFICATION_ID, notification)
+            recordConversationIds(conversationKey, allMessageIds)
 
             val realmDisplay = state.realmName ?: serverUrl
             val summaryNotification = NotificationCompat.Builder(context, CHANNEL_ID)
@@ -249,6 +462,7 @@ class NativeNotificationRenderer(private val context: Context) {
                 .setGroup(groupKey)
                 .setGroupSummary(true)
                 .setStyle(NotificationCompat.InboxStyle().setSummaryText(realmDisplay))
+                .addExtras(Bundle().apply { putString(EXTRA_ACCOUNT_KEY, groupKey) })
                 .build()
 
             manager.notify(groupKey, NOTIFICATION_ID, summaryNotification)
@@ -258,56 +472,229 @@ class NativeNotificationRenderer(private val context: Context) {
         }
     }
 
+    @SuppressLint("MissingPermission")
     fun removeReadNotifications(
         realmUrl: String,
         userId: Int,
         readMessageIds: Set<Int>,
         readAll: Boolean,
     ) {
+        if (!readAll && readMessageIds.isEmpty()) return
         val groupKey = accountKeyForNotif(realmUrl, userId)
         val manager = NotificationManagerCompat.from(context)
-        var haveRemaining = false
 
-        val active = try {
+        val activeList = try {
             manager.activeNotifications
         } catch (_: Throwable) {
-            return
+            null
         }
 
-        for (sbn in active) {
-            if (sbn.notification.group != groupKey) continue
-            if (sbn.tag == groupKey) continue
+        registryLock.withLock {
+            val registry = loadRegistryLocked()
+            var registryChanged = false
+            var haveRemaining = false
+            val handledTags = HashSet<String>()
 
-            if (readAll) {
-                try {
-                    manager.cancel(sbn.tag, sbn.id)
-                } catch (_: Throwable) {
+            if (activeList != null) {
+                for (sbn in activeList) {
+                    if (!isMatchingAccountConversationSbn(sbn, groupKey)) continue
+                    val tag = sbn.tag ?: continue
+                    handledTags.add(tag)
+
+                    if (readAll) {
+                        try {
+                            manager.cancel(tag, sbn.id)
+                        } catch (_: Throwable) {
+                        }
+                        if (registry.remove(tag) != null) registryChanged = true
+                        continue
+                    }
+
+                    val currentIds = extractMessageIdsFromSbn(sbn, registry[tag])
+                    if (currentIds.isEmpty()) {
+                        haveRemaining = true
+                        continue
+                    }
+
+                    val remainingIds = currentIds.filterNot { it in readMessageIds }
+                    if (remainingIds.isEmpty()) {
+                        try {
+                            manager.cancel(tag, sbn.id)
+                        } catch (_: Throwable) {
+                        }
+                        if (registry.remove(tag) != null) registryChanged = true
+                        continue
+                    }
+
+                    if (remainingIds.size < currentIds.size) {
+                        val updated = updatePartiallyReadNotification(
+                            manager = manager,
+                            groupKey = groupKey,
+                            tag = tag,
+                            sbn = sbn,
+                            readMessageIds = readMessageIds,
+                            remainingIds = remainingIds,
+                        )
+                        if (updated) {
+                            registry[tag] = remainingIds
+                            registryChanged = true
+                            haveRemaining = true
+                        } else {
+                            haveRemaining = true
+                        }
+                    } else {
+                        if (registry[tag] != currentIds) {
+                            registry[tag] = currentIds
+                            registryChanged = true
+                        }
+                        haveRemaining = true
+                    }
                 }
-                continue
-            }
 
-            val lastId = sbn.notification.extras?.getString(EXTRA_LAST_MESSAGE_ID)?.toIntOrNull()
-            if (lastId != null && lastId in readMessageIds) {
-                try {
-                    manager.cancel(sbn.tag, sbn.id)
-                } catch (_: Throwable) {
+                // Prune registry entries already dismissed by user swipe, or cancel if activeList missed them
+                val orphanTags = registry.keys.filter {
+                    isConversationTagForAccount(it, groupKey) && it !in handledTags
+                }
+                for (tag in orphanTags) {
+                    registry.remove(tag)
+                    registryChanged = true
                 }
             } else {
-                haveRemaining = true
+                // Fallback when OEM NotificationManager throws on activeNotifications
+                val accountTags = registry.keys.filter { isConversationTagForAccount(it, groupKey) }
+                for (tag in accountTags) {
+                    if (readAll) {
+                        try {
+                            manager.cancel(tag, NOTIFICATION_ID)
+                        } catch (_: Throwable) {
+                        }
+                        registry.remove(tag)
+                        registryChanged = true
+                        continue
+                    }
+                    val currentIds = registry[tag].orEmpty()
+                    val remainingIds = currentIds.filterNot { it in readMessageIds }
+                    if (remainingIds.isEmpty()) {
+                        try {
+                            manager.cancel(tag, NOTIFICATION_ID)
+                        } catch (_: Throwable) {
+                        }
+                        registry.remove(tag)
+                        registryChanged = true
+                    } else {
+                        if (remainingIds.size != currentIds.size) {
+                            registry[tag] = remainingIds
+                            registryChanged = true
+                        }
+                        haveRemaining = true
+                    }
+                }
             }
-        }
 
-        if (!haveRemaining) {
-            try {
-                manager.cancel(groupKey, NOTIFICATION_ID)
-            } catch (_: Throwable) {
+            if (registryChanged) {
+                saveRegistryLocked(registry)
+            }
+
+            if (!haveRemaining) {
+                try {
+                    manager.cancel(groupKey, NOTIFICATION_ID)
+                } catch (_: Throwable) {
+                }
             }
         }
     }
 
+    @SuppressLint("MissingPermission")
+    private fun updatePartiallyReadNotification(
+        manager: NotificationManagerCompat,
+        groupKey: String,
+        tag: String,
+        sbn: StatusBarNotification,
+        readMessageIds: Set<Int>,
+        remainingIds: List<Int>,
+    ): Boolean {
+        if (!hasNotificationPermission()) return false
+        val existingStyle = try {
+            NotificationCompat.MessagingStyle.extractMessagingStyleFromNotification(sbn.notification)
+        } catch (_: Throwable) {
+            null
+        } ?: return false
+
+        val keptMessages = existingStyle.messages.filter { msg ->
+            val id = msg.extras.getString(EXTRA_ZULIP_MESSAGE_ID)?.toIntOrNull()
+            id == null || id !in readMessageIds
+        }
+        if (keptMessages.isEmpty()) {
+            try {
+                manager.cancel(tag, sbn.id)
+            } catch (_: Throwable) {
+            }
+            return false
+        }
+
+        val rebuiltStyle = NotificationCompat.MessagingStyle(existingStyle.user)
+            .setConversationTitle(existingStyle.conversationTitle)
+            .setGroupConversation(existingStyle.isGroupConversation)
+        keptMessages.forEach { rebuiltStyle.addMessage(it) }
+
+        val firstNarrowHash = keptMessages.firstOrNull()
+            ?.extras?.getString(EXTRA_NARROW_HASH)
+            ?.takeIf { it.isNotBlank() }
+        val contentIntent = if (firstNarrowHash != null) {
+            buildConversationPendingIntent(tag, firstNarrowHash)
+        } else {
+            sbn.notification.contentIntent
+        }
+
+        val lastRemainingId = remainingIds.last()
+        val extras = Bundle().apply {
+            putString(EXTRA_ACCOUNT_KEY, groupKey)
+            putString(EXTRA_LAST_MESSAGE_ID, lastRemainingId.toString())
+            putString(EXTRA_MESSAGE_IDS, remainingIds.joinToString(","))
+        }
+
+        val updatedBuilder = NotificationCompat.Builder(context, CHANNEL_ID)
+            .setAutoCancel(true)
+            .setOnlyAlertOnce(true)
+            .setSilent(true)
+            .setColor(ZULIP_BRAND_COLOR)
+            .setSmallIcon(R.drawable.zulip_notification)
+            .setGroup(groupKey)
+            .setStyle(rebuiltStyle)
+            .setNumber(keptMessages.size)
+            .addExtras(extras)
+        if (contentIntent != null) {
+            updatedBuilder.setContentIntent(contentIntent)
+        }
+
+        return try {
+            manager.notify(tag, sbn.id, updatedBuilder.build())
+            true
+        } catch (_: Throwable) {
+            false
+        }
+    }
+
     fun removeAllNotifications() {
+        registryLock.withLock {
+            saveRegistryLocked(emptyMap())
+        }
         try {
-            NotificationManagerCompat.from(context).cancelAll()
+            val manager = NotificationManagerCompat.from(context)
+            val active = try {
+                manager.activeNotifications
+            } catch (_: Throwable) {
+                null
+            }
+            if (active != null) {
+                for (sbn in active) {
+                    if (sbn.id == NOTIFICATION_ID) {
+                        manager.cancel(sbn.tag, sbn.id)
+                    }
+                }
+            } else {
+                manager.cancelAll()
+            }
         } catch (_: Throwable) {
         }
     }

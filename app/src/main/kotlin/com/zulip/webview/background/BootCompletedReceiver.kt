@@ -3,6 +3,7 @@ package com.zulip.webview.background
 import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
+import com.zulip.webview.updater.AppUpdateScheduler
 
 class BootCompletedReceiver : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent?) {
@@ -10,6 +11,8 @@ class BootCompletedReceiver : BroadcastReceiver() {
         if (action != Intent.ACTION_BOOT_COMPLETED && action != Intent.ACTION_MY_PACKAGE_REPLACED) {
             return
         }
-        ZulipBackgroundScheduler.scheduleNext(context.applicationContext)
+        val appContext = context.applicationContext
+        ZulipBackgroundScheduler.scheduleNext(appContext)
+        AppUpdateScheduler.syncSchedule(appContext)
     }
 }

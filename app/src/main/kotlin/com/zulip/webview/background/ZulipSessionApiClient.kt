@@ -71,7 +71,7 @@ class ZulipSessionApiClient(private val context: Context) {
     companion object {
         private const val CONNECT_TIMEOUT_MS = 8_000
         private const val READ_TIMEOUT_MS = 10_000
-        private const val USER_AGENT = "ZulipWebAndroid/1.3.0 (Android; Chromium/160)"
+        private const val USER_AGENT = "ZulipWebAndroid/1.3.3 (Android; Chromium/160)"
 
         private val CSRF_INPUT_REGEX_1 = Regex(
             """<input[^>]*name=["']csrfmiddlewaretoken["'][^>]*value=["']([^"']+)["']""",
@@ -176,9 +176,9 @@ class ZulipSessionApiClient(private val context: Context) {
             "client_gravatar" to "true",
             "slim_presence" to "true",
             "include_subscribers" to "false",
-            "event_types" to """["message","update_message_flags","user_settings","subscription","user_topic","muted_users","alert_words","realm"]""",
+            "event_types" to """["message","update_message_flags","delete_message","user_settings","subscription","user_topic","muted_users","alert_words","realm"]""",
             "fetch_event_types" to """["realm","user_settings","subscription","user_topic","muted_users","alert_words"]""",
-            "client_capabilities" to """{"notification_settings_null":true,"user_settings_object":true,"empty_topic_name":true}""",
+            "client_capabilities" to """{"notification_settings_null":true,"bulk_message_deletion":true,"user_settings_object":true,"empty_topic_name":true}""",
         )
         if (session.zulipFeatureLevel >= 481) {
             params["idle_queue_timeout"] = "\"mobile\""
@@ -306,7 +306,7 @@ class ZulipSessionApiClient(private val context: Context) {
         if (!hasSessionCookie(cookie)) return MessagesResult.Unauthorized
 
         val narrow = enc("""[{"operator":"is","operand":"unread"}]""")
-        val path = "json/messages?anchor=$anchorMessageId&num_before=0&num_after=100&narrow=$narrow&apply_markdown=true&client_gravatar=true&allow_empty_topic_name=true"
+        val path = "json/messages?anchor=$anchorMessageId&include_anchor=true&num_before=0&num_after=100&narrow=$narrow&apply_markdown=true&client_gravatar=true&allow_empty_topic_name=true"
         val resp = rawRequest(serverUrl, "GET", path, cookie, null, null)
         if (resp.statusCode == 401 || resp.statusCode == 403) return MessagesResult.Unauthorized
         if (resp.statusCode != 200 || resp.json == null) {
@@ -314,6 +314,50 @@ class ZulipSessionApiClient(private val context: Context) {
         }
         val messages = parseMessagesArray(resp.json.optJSONArray("messages"), selfUserId)
         return MessagesResult.Success(messages, resp.json.optBoolean("found_newest", true))
+    }
+
+    fun findReadOrDeletedMessageIds(serverUrl: String, candidateIds: Set<Int>): Set<Int>? {
+        if (candidateIds.isEmpty()) return emptySet()
+        val cookie = getWebViewCookieHeader(serverUrl)
+        if (!hasSessionCookie(cookie)) return null
+
+        val narrow = enc("""[{"operator":"is","operand":"unread"}]""")
+        val remaining = candidateIds.toSortedSet()
+        val readOrDeleted = LinkedHashSet<Int>()
+
+        for (page in 0 until 3) {
+            if (remaining.isEmpty()) break
+            val anchor = remaining.first()
+            val path = "json/messages?anchor=$anchor&include_anchor=true&num_before=0&num_after=200&narrow=$narrow&apply_markdown=false&allow_empty_topic_name=true"
+            val resp = rawRequest(serverUrl, "GET", path, cookie, null, null)
+            if (resp.statusCode != 200 || resp.json == null) return null
+
+            val arr = resp.json.optJSONArray("messages")
+            val unreadIds = HashSet<Int>(arr?.length() ?: 0)
+            var maxReturnedId = anchor
+            if (arr != null) {
+                for (i in 0 until arr.length()) {
+                    val id = arr.optJSONObject(i)?.optInt("id", -1) ?: -1
+                    if (id > 0) {
+                        unreadIds.add(id)
+                        if (id > maxReturnedId) maxReturnedId = id
+                    }
+                }
+            }
+            val foundNewest = resp.json.optBoolean("found_newest", true)
+
+            val snapshot = remaining.toList()
+            for (id in snapshot) {
+                if (foundNewest || id <= maxReturnedId) {
+                    if (id !in unreadIds) {
+                        readOrDeleted.add(id)
+                    }
+                    remaining.remove(id)
+                }
+            }
+            if (foundNewest || maxReturnedId <= anchor) break
+        }
+        return readOrDeleted
     }
 
     fun parseMessageFromEvent(event: JSONObject, selfUserId: Int): ZulipMessage {

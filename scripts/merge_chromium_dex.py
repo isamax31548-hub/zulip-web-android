@@ -111,17 +111,28 @@ public class ChromiumDexMerger {
         System.out.println("[dex-merge] App classes: " + appClasses.size());
 
         int appAdded = 0;
+        int appOverrode = 0;
         Map<String, byte[]> merged = new LinkedHashMap<>(chromiumClasses);
         for (Map.Entry<String, byte[]> e : appClasses.entrySet()) {
             String key = e.getKey();
-            boolean isAppRClass = key.endsWith("/R;") || key.contains("/R$");
-            boolean isAppOverride = key.equals("Lorg/chromium/build/NativeLibraries;");
-            if (!merged.containsKey(key) || isAppOverride || (isAppRClass && !key.startsWith("Lgen/base_module/") && !key.startsWith("Lorg/chromium/"))) {
-                merged.put(key, e.getValue());
+            boolean isProtectedChromiumClass =
+                (key.startsWith("Lgen/base_module/") || key.startsWith("Lorg/chromium/"))
+                    && !key.equals("Lorg/chromium/build/NativeLibraries;");
+            if (isProtectedChromiumClass) {
+                continue;
+            }
+            if (merged.containsKey(key)) {
+                appOverrode++;
+            } else {
                 appAdded++;
             }
+            merged.put(key, e.getValue());
         }
-        System.out.println("[dex-merge] Added " + appAdded + " non-overlapping App classes (total=" + merged.size() + ")");
+        System.out.println(
+            "[dex-merge] App classes merged: added=" + appAdded
+                + ", overrode=" + appOverrode
+                + " (total=" + merged.size() + ")"
+        );
 
         D8Command.Builder mergeBuilder = D8Command.builder()
             .setMinApiLevel(29)

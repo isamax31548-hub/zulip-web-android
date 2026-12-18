@@ -1,5 +1,6 @@
 package com.zulip.webview.background
 
+import android.app.Notification
 import android.app.NotificationManager
 import android.content.Context
 import androidx.core.app.NotificationCompat
@@ -73,7 +74,12 @@ class ReadNotificationsSyncTest {
         flags = setOf("mentioned"),
     )
 
-    private fun messageEventJson(eventId: Int, messageId: Int, text: String): JSONObject =
+    private fun messageEventJson(
+        eventId: Int,
+        messageId: Int,
+        text: String,
+        timestampSeconds: Long = 1_700_000_000L + messageId,
+    ): JSONObject =
         JSONObject().apply {
             put("id", eventId)
             put("type", "message")
@@ -84,7 +90,7 @@ class ReadNotificationsSyncTest {
                     put("id", messageId)
                     put("sender_id", 42)
                     put("sender_full_name", "Alice")
-                    put("timestamp", 1_700_000_000L + messageId)
+                    put("timestamp", timestampSeconds)
                     put("type", "stream")
                     put("stream_id", 7)
                     put("display_recipient", "backend")
@@ -261,5 +267,108 @@ class ReadNotificationsSyncTest {
         )
         assertEquals(5, fastWithNotifs)
         assertEquals(15, slowWithoutNotifs)
+    }
+
+    @Test
+    fun notificationsUseGroupAlertChildrenAndSilentSummary() {
+        val state = defaultState()
+        assertTrue(renderer.showMessageNotification(serverUrl, selfUserId, state, sampleStreamMessage(401, "Привет"), null, false))
+
+        val nm = context.getSystemService(NotificationManager::class.java)!!
+        val groupKey = NativeNotificationRenderer.accountKeyForNotif(serverUrl, selfUserId)
+        val convTag = NativeNotificationRenderer.conversationKeyForMessage(
+            serverUrl,
+            selfUserId,
+            sampleStreamMessage(401, "Привет"),
+        )
+
+        val convSbn = nm.activeNotifications.firstOrNull { it.tag == convTag }
+        val summarySbn = nm.activeNotifications.firstOrNull { it.tag == groupKey }
+        assertTrue(convSbn != null)
+        assertTrue(summarySbn != null)
+
+        assertEquals(
+            NotificationCompat.GROUP_ALERT_CHILDREN,
+            NotificationCompat.getGroupAlertBehavior(convSbn!!.notification),
+        )
+        assertEquals(
+            NotificationCompat.GROUP_ALERT_CHILDREN,
+            NotificationCompat.getGroupAlertBehavior(summarySbn!!.notification),
+        )
+        assertTrue(
+            (summarySbn.notification.flags and Notification.FLAG_ONLY_ALERT_ONCE) != 0,
+        )
+    }
+
+    @Test
+    fun processEventsSkipsShowingWhenAppEntersForegroundMidPoll() {
+        val state = defaultState()
+        val settings = defaultSettings()
+
+        val (notified, _) = ZulipPollEngine.processEvents(
+            serverUrl = serverUrl,
+            selfUserId = selfUserId,
+            state = state,
+            events = listOf(messageEventJson(eventId = 20, messageId = 501, text = "Уже открыто")),
+            settings = settings,
+            cookieHeader = null,
+            api = api,
+            renderer = renderer,
+            shouldSuppressShow = { true },
+        )
+
+        assertEquals(0, notified)
+        assertEquals(20, state.lastEventId)
+        assertEquals(501, state.lastSeenMessageId)
+        val nm = context.getSystemService(NotificationManager::class.java)!!
+        assertTrue(nm.activeNotifications.isEmpty())
+    }
+
+    @Test
+    fun processEventsSettleCheckSuppressesMessageReadOnDesktopImmediately() {
+        val state = defaultState()
+        val settings = defaultSettings()
+        val nowSec = System.currentTimeMillis() / 1000L
+
+        val (notified, hadActivity) = ZulipPollEngine.processEvents(
+            serverUrl = serverUrl,
+            selfUserId = selfUserId,
+            state = state,
+            events = listOf(
+                messageEventJson(
+                    eventId = 30,
+                    messageId = 601,
+                    text = "Прочитано на ПК за 0.5 сек",
+                    timestampSeconds = nowSec,
+                ),
+            ),
+            settings = settings,
+            cookieHeader = null,
+            api = api,
+            renderer = renderer,
+            queueIdForSettleCheck = "q-1",
+            freshMessageSettleDelayMs = 0L,
+            fetchFollowUpEvents = {
+                EventsResult.Success(
+                    listOf(
+                        JSONObject().apply {
+                            put("id", 31)
+                            put("type", "update_message_flags")
+                            put("op", "add")
+                            put("flag", "read")
+                            put("all", false)
+                            put("messages", JSONArray().put(601))
+                        },
+                    ),
+                )
+            },
+        )
+
+        assertEquals(0, notified)
+        assertTrue(hadActivity)
+        assertEquals(31, state.lastEventId)
+        assertEquals(601, state.lastSeenMessageId)
+        val nm = context.getSystemService(NotificationManager::class.java)!!
+        assertTrue(nm.activeNotifications.isEmpty())
     }
 }

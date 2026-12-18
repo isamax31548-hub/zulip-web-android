@@ -416,8 +416,9 @@ class MainActivity : AppCompatActivity(), ChromiumEngineHolder.BridgeListener {
         if (script.isBlank()) return
 
         val fontSizePx = BackgroundSyncPrefs.getSettings(applicationContext).webFontSizePx
+        val appInBackground = !BackgroundSyncPrefs.getStatus(applicationContext).isAppInForeground
         val initPrefix =
-            "window.__zulipBridgeInitConfig = { serverUrl: ${JSONObject.quote(serverUrl)}, fontSizePx: $fontSizePx };\n"
+            "window.__zulipBridgeInitConfig = { serverUrl: ${JSONObject.quote(serverUrl)}, fontSizePx: $fontSizePx, appInBackground: $appInBackground };\n"
         try {
             wc.evaluateJavaScriptForTests(initPrefix + script, null)
         } catch (_: Throwable) {
@@ -501,6 +502,7 @@ class MainActivity : AppCompatActivity(), ChromiumEngineHolder.BridgeListener {
         BackgroundSyncPrefs.setAppInForeground(applicationContext, true)
         ZulipBackgroundScheduler.cancelAlarmOnly(applicationContext)
         activeWebContents()?.updateWebContentsVisibility(2) // Visibility.VISIBLE
+        ChromiumEngineHolder.setAppInBackground(false)
         ChromiumEngineHolder.requestCookieSync(applicationContext)
         reconcileActiveNotificationsAsync()
         if (pendingOpenUpdateDialog) {
@@ -536,6 +538,7 @@ class MainActivity : AppCompatActivity(), ChromiumEngineHolder.BridgeListener {
     override fun onStop() {
         super.onStop()
         ChromiumEngineHolder.requestCookieSync(applicationContext)
+        ChromiumEngineHolder.setAppInBackground(true)
         activeWebContents()?.updateWebContentsVisibility(0) // Visibility.HIDDEN
         BackgroundSyncPrefs.setAppInForeground(applicationContext, false)
         ZulipBackgroundScheduler.scheduleNext(applicationContext)

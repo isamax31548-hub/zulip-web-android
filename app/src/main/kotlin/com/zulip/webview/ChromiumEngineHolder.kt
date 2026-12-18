@@ -124,6 +124,12 @@ object ChromiumEngineHolder {
         )
     }
 
+    fun setAppInBackground(inBackground: Boolean) {
+        evaluateJsOnMain(
+            "if (window.__zulipSetAppBackground) { window.__zulipSetAppBackground($inBackground); }",
+        )
+    }
+
     fun navigateToHash(hash: String) {
         evaluateJsOnMain(
             "if (window.__zulipNavigateHash) { window.__zulipNavigateHash(${JSONObject.quote(hash)}); }",

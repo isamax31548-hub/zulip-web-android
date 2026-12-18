@@ -17,6 +17,8 @@ data class PollOutcome(
 object ZulipPollEngine {
     private val lock = ReentrantLock()
     private const val ACTIVE_RECONCILE_INTERVAL_MS = 3L * 60L * 1000L
+    private const val FRESH_MESSAGE_MAX_AGE_SEC = 15L
+    private const val FRESH_MESSAGE_SETTLE_DELAY_MS = 1_500L
 
     @Volatile
     private var lastActiveReconcileEpochMs: Long = 0L
@@ -160,6 +162,11 @@ object ZulipPollEngine {
         var totalNotified = 0
         var anyActivity = false
         var summary = "ok"
+        val shouldSuppressShow: () -> Boolean = {
+            !force && BackgroundSyncPrefs.getStatus(appContext).isAppInForeground
+        }
+        val hadActiveBeforePoll = !freshlyRegistered &&
+            renderer.hasActiveNotificationsForAccount(serverUrl, selfUserId)
 
         when (val eventsRes = api.getEvents(serverUrl, queueId, state.lastEventId)) {
             is EventsResult.Success -> {
@@ -172,13 +179,18 @@ object ZulipPollEngine {
                     cookieHeader = cookie,
                     api = api,
                     renderer = renderer,
+                    shouldSuppressShow = shouldSuppressShow,
+                    queueIdForSettleCheck = queueId,
+                    freshMessageSettleDelayMs = if (force) 0L else FRESH_MESSAGE_SETTLE_DELAY_MS,
+                    fetchFollowUpEvents = { qId -> api.getEvents(serverUrl, qId, state.lastEventId) },
                 )
                 totalNotified = outcome.first
                 anyActivity = outcome.second
                 summary = if (totalNotified > 0) "notified:$totalNotified" else "ok"
 
                 val now = System.currentTimeMillis()
-                if (!freshlyRegistered &&
+                if (hadActiveBeforePoll &&
+                    totalNotified == 0 &&
                     now - lastActiveReconcileEpochMs >= ACTIVE_RECONCILE_INTERVAL_MS &&
                     renderer.hasActiveNotificationsForAccount(serverUrl, selfUserId)
                 ) {
@@ -201,6 +213,7 @@ object ZulipPollEngine {
                             cookieHeader = cookie,
                             api = api,
                             renderer = renderer,
+                            shouldSuppressShow = shouldSuppressShow,
                         )
                         totalNotified = outcome.first
                         anyActivity = outcome.second
@@ -318,6 +331,10 @@ object ZulipPollEngine {
         cookieHeader: String?,
         api: ZulipSessionApiClient,
         renderer: NativeNotificationRenderer,
+        shouldSuppressShow: () -> Boolean = { false },
+        queueIdForSettleCheck: String? = null,
+        freshMessageSettleDelayMs: Long = 0L,
+        fetchFollowUpEvents: ((String) -> EventsResult)? = null,
     ): Pair<Int, Boolean> {
         var notified = 0
         var activity = false
@@ -325,85 +342,112 @@ object ZulipPollEngine {
         val pendingMessages = LinkedHashMap<Int, ZulipMessage>()
         var readAll = false
 
-        for (event in events) {
-            val eventId = event.optInt("id", state.lastEventId)
-            if (eventId > state.lastEventId) {
-                state.lastEventId = eventId
-            }
-
-            when (event.optString("type")) {
-                "message" -> {
-                    val msg = api.parseMessageFromEvent(event, selfUserId)
-                    val prevLastSeen = state.lastSeenMessageId ?: 0
-                    if (msg.id > prevLastSeen) {
-                        state.lastSeenMessageId = msg.id
-                    }
-                    if ("read" !in msg.flags) {
-                        pendingMessages[msg.id] = msg
-                    }
+        fun consumeBatch(batch: List<JSONObject>) {
+            for (event in batch) {
+                val eventId = event.optInt("id", state.lastEventId)
+                if (eventId > state.lastEventId) {
+                    state.lastEventId = eventId
                 }
 
-                "update_message_flags" -> {
-                    val op = event.optString("op")
-                    val flag = event.optString("flag")
-                    if (op == "add" && flag == "read") {
-                        if (event.optBoolean("all", false)) {
-                            readAll = true
-                            pendingMessages.clear()
-                            readIdsToCancel.clear()
-                            activity = true
-                        } else {
+                when (event.optString("type")) {
+                    "message" -> {
+                        val msg = api.parseMessageFromEvent(event, selfUserId)
+                        val prevLastSeen = state.lastSeenMessageId ?: 0
+                        if (msg.id > prevLastSeen) {
+                            state.lastSeenMessageId = msg.id
+                        }
+                        if ("read" !in msg.flags) {
+                            pendingMessages[msg.id] = msg
+                        }
+                    }
+
+                    "update_message_flags" -> {
+                        val op = event.optString("op")
+                        val flag = event.optString("flag")
+                        if (op == "add" && flag == "read") {
+                            if (event.optBoolean("all", false)) {
+                                readAll = true
+                                pendingMessages.clear()
+                                readIdsToCancel.clear()
+                                activity = true
+                            } else {
+                                val arr = event.optJSONArray("messages")
+                                if (arr != null) {
+                                    for (i in 0 until arr.length()) {
+                                        val id = arr.optInt(i, -1)
+                                        if (id > 0) {
+                                            pendingMessages.remove(id)
+                                            readIdsToCancel.add(id)
+                                        }
+                                    }
+                                    if (arr.length() > 0) activity = true
+                                }
+                            }
+                        } else if (op == "remove" && flag == "read" && !readAll) {
                             val arr = event.optJSONArray("messages")
                             if (arr != null) {
                                 for (i in 0 until arr.length()) {
                                     val id = arr.optInt(i, -1)
                                     if (id > 0) {
-                                        pendingMessages.remove(id)
-                                        readIdsToCancel.add(id)
+                                        readIdsToCancel.remove(id)
                                     }
                                 }
-                                if (arr.length() > 0) activity = true
                             }
                         }
-                    } else if (op == "remove" && flag == "read" && !readAll) {
-                        val arr = event.optJSONArray("messages")
-                        if (arr != null) {
-                            for (i in 0 until arr.length()) {
-                                val id = arr.optInt(i, -1)
+                    }
+
+                    "delete_message" -> {
+                        val idsArr = event.optJSONArray("message_ids")
+                        if (idsArr != null) {
+                            for (i in 0 until idsArr.length()) {
+                                val id = idsArr.optInt(i, -1)
                                 if (id > 0) {
-                                    readIdsToCancel.remove(id)
+                                    pendingMessages.remove(id)
+                                    readIdsToCancel.add(id)
+                                    activity = true
                                 }
                             }
                         }
-                    }
-                }
-
-                "delete_message" -> {
-                    val idsArr = event.optJSONArray("message_ids")
-                    if (idsArr != null) {
-                        for (i in 0 until idsArr.length()) {
-                            val id = idsArr.optInt(i, -1)
-                            if (id > 0) {
-                                pendingMessages.remove(id)
-                                readIdsToCancel.add(id)
-                                activity = true
-                            }
+                        val singleId = event.optInt("message_id", -1)
+                        if (singleId > 0) {
+                            pendingMessages.remove(singleId)
+                            readIdsToCancel.add(singleId)
+                            activity = true
                         }
                     }
-                    val singleId = event.optInt("message_id", -1)
-                    if (singleId > 0) {
-                        pendingMessages.remove(singleId)
-                        readIdsToCancel.add(singleId)
-                        activity = true
+
+                    "user_settings" -> applyUserSettingsEvent(state, event)
+                    "subscription" -> applySubscriptionEvent(state, event)
+                    "user_topic" -> applyUserTopicEvent(state, event)
+                    "muted_users" -> applyMutedUsersEvent(state, event)
+                    "alert_words" -> applyAlertWordsEvent(state, event)
+                    "realm" -> applyRealmEvent(state, event)
+                }
+            }
+        }
+
+        consumeBatch(events)
+
+        if (queueIdForSettleCheck != null && fetchFollowUpEvents != null && !shouldSuppressShow()) {
+            val nowSec = System.currentTimeMillis() / 1000L
+            val hasFreshNotifiable = pendingMessages.values.any { msg ->
+                val ageSec = nowSec - msg.timestampSeconds
+                ageSec in -30L..FRESH_MESSAGE_MAX_AGE_SEC &&
+                    ZulipNotificationFilter.shouldNotify(msg, state, settings.notifFilterMode)
+            }
+            if (hasFreshNotifiable) {
+                if (freshMessageSettleDelayMs > 0L) {
+                    try {
+                        Thread.sleep(freshMessageSettleDelayMs)
+                    } catch (_: InterruptedException) {
                     }
                 }
-
-                "user_settings" -> applyUserSettingsEvent(state, event)
-                "subscription" -> applySubscriptionEvent(state, event)
-                "user_topic" -> applyUserTopicEvent(state, event)
-                "muted_users" -> applyMutedUsersEvent(state, event)
-                "alert_words" -> applyAlertWordsEvent(state, event)
-                "realm" -> applyRealmEvent(state, event)
+                if (!shouldSuppressShow()) {
+                    val followUp = fetchFollowUpEvents(queueIdForSettleCheck)
+                    if (followUp is EventsResult.Success && followUp.events.isNotEmpty()) {
+                        consumeBatch(followUp.events)
+                    }
+                }
             }
         }
 
@@ -417,6 +461,7 @@ object ZulipPollEngine {
         }
 
         for (msg in pendingMessages.values) {
+            if (shouldSuppressShow()) break
             if (ZulipNotificationFilter.shouldNotify(msg, state, settings.notifFilterMode)) {
                 if (renderer.showMessageNotification(
                         serverUrl = serverUrl,
@@ -444,6 +489,7 @@ object ZulipPollEngine {
         cookieHeader: String?,
         api: ZulipSessionApiClient,
         renderer: NativeNotificationRenderer,
+        shouldSuppressShow: () -> Boolean = { false },
     ): Pair<Int, Boolean> {
         var activity = false
         if (reconcileActiveWithApi(serverUrl, selfUserId, api, renderer) > 0) {
@@ -460,6 +506,7 @@ object ZulipPollEngine {
             if (msg.id > (state.lastSeenMessageId ?: 0)) {
                 state.lastSeenMessageId = msg.id
             }
+            if (shouldSuppressShow()) continue
             if (ZulipNotificationFilter.shouldNotify(msg, state, settings.notifFilterMode)) {
                 if (renderer.showMessageNotification(
                         serverUrl = serverUrl,

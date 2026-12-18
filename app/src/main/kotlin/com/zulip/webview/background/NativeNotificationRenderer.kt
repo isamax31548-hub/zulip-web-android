@@ -29,10 +29,17 @@ import java.net.HttpURLConnection
 import java.net.URL
 import java.security.MessageDigest
 import java.util.Locale
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.locks.ReentrantLock
 import kotlin.concurrent.withLock
 
 class NativeNotificationRenderer(private val context: Context) {
+    private enum class PartialUpdateOutcome {
+        UPDATED,
+        CANCELLED,
+        FAILED,
+    }
+
     companion object {
         const val CHANNEL_ID = "messages-4"
         const val NOTIFICATION_ID = 0x00C0FFEE
@@ -45,7 +52,9 @@ class NativeNotificationRenderer(private val context: Context) {
         val VIBRATION_PATTERN = longArrayOf(0, 125, 100, 450)
         private const val AVATAR_TTL_MS = 24L * 60L * 60L * 1000L
         private const val ACTIVE_REGISTRY_FILE = "zulip_active_notifications.json"
+        private const val RECENT_POST_GRACE_MS = 5_000L
         private val registryLock = ReentrantLock()
+        private val recentlyPostedAtMs = ConcurrentHashMap<String, Long>()
 
         fun accountKeyForNotif(realmUrl: String, userId: Int): String = "$realmUrl|$userId"
 
@@ -145,8 +154,10 @@ class NativeNotificationRenderer(private val context: Context) {
             val map = loadRegistryLocked()
             if (messageIds.isEmpty()) {
                 map.remove(conversationKey)
+                recentlyPostedAtMs.remove(conversationKey)
             } else {
                 map[conversationKey] = messageIds.distinct()
+                recentlyPostedAtMs[conversationKey] = System.currentTimeMillis()
             }
             saveRegistryLocked(map)
         }
@@ -257,15 +268,28 @@ class NativeNotificationRenderer(private val context: Context) {
                 }
             }
 
-            val staleTags = registry.keys.filter {
+            val now = System.currentTimeMillis()
+            val missingTags = registry.keys.filter {
                 isConversationTagForAccount(it, groupKey) && it !in seenTags
             }
-            if (staleTags.isNotEmpty()) {
-                staleTags.forEach { registry.remove(it) }
-                registryChanged = true
+            for (tag in missingTags) {
+                val postedAt = recentlyPostedAtMs[tag] ?: 0L
+                if (now - postedAt < RECENT_POST_GRACE_MS) {
+                    ids.addAll(registry[tag].orEmpty())
+                } else {
+                    registry.remove(tag)
+                    recentlyPostedAtMs.remove(tag)
+                    registryChanged = true
+                }
             }
             if (registryChanged) {
                 saveRegistryLocked(registry)
+            }
+            if (ids.isEmpty() && activeList.any { it.id == NOTIFICATION_ID && it.tag == groupKey }) {
+                try {
+                    manager.cancel(groupKey, NOTIFICATION_ID)
+                } catch (_: Throwable) {
+                }
             }
             ids
         }
@@ -300,6 +324,17 @@ class NativeNotificationRenderer(private val context: Context) {
             }
         }
         return result
+    }
+
+    private fun buildSummaryPendingIntent(groupKey: String): PendingIntent {
+        return PendingIntent.getActivity(
+            context,
+            groupKey.hashCode(),
+            Intent(context, MainActivity::class.java).apply {
+                flags = Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_NEW_TASK
+            },
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+        )
     }
 
     private fun buildConversationPendingIntent(
@@ -444,6 +479,7 @@ class NativeNotificationRenderer(private val context: Context) {
             .setColor(ZULIP_BRAND_COLOR)
             .setSmallIcon(R.drawable.zulip_notification)
             .setGroup(groupKey)
+            .setGroupAlertBehavior(NotificationCompat.GROUP_ALERT_CHILDREN)
             .setStyle(style)
             .setNumber(style.messages.size)
             .addExtras(extras)
@@ -457,11 +493,15 @@ class NativeNotificationRenderer(private val context: Context) {
             val realmDisplay = state.realmName ?: serverUrl
             val summaryNotification = NotificationCompat.Builder(context, CHANNEL_ID)
                 .setAutoCancel(true)
+                .setOnlyAlertOnce(true)
+                .setSilent(true)
                 .setColor(ZULIP_BRAND_COLOR)
                 .setSmallIcon(R.drawable.zulip_notification)
                 .setGroup(groupKey)
                 .setGroupSummary(true)
+                .setGroupAlertBehavior(NotificationCompat.GROUP_ALERT_CHILDREN)
                 .setStyle(NotificationCompat.InboxStyle().setSummaryText(realmDisplay))
+                .setContentIntent(buildSummaryPendingIntent(groupKey))
                 .addExtras(Bundle().apply { putString(EXTRA_ACCOUNT_KEY, groupKey) })
                 .build()
 
@@ -506,6 +546,7 @@ class NativeNotificationRenderer(private val context: Context) {
                             manager.cancel(tag, sbn.id)
                         } catch (_: Throwable) {
                         }
+                        recentlyPostedAtMs.remove(tag)
                         if (registry.remove(tag) != null) registryChanged = true
                         continue
                     }
@@ -522,25 +563,34 @@ class NativeNotificationRenderer(private val context: Context) {
                             manager.cancel(tag, sbn.id)
                         } catch (_: Throwable) {
                         }
+                        recentlyPostedAtMs.remove(tag)
                         if (registry.remove(tag) != null) registryChanged = true
                         continue
                     }
 
                     if (remainingIds.size < currentIds.size) {
-                        val updated = updatePartiallyReadNotification(
-                            manager = manager,
-                            groupKey = groupKey,
-                            tag = tag,
-                            sbn = sbn,
-                            readMessageIds = readMessageIds,
-                            remainingIds = remainingIds,
-                        )
-                        if (updated) {
-                            registry[tag] = remainingIds
-                            registryChanged = true
-                            haveRemaining = true
-                        } else {
-                            haveRemaining = true
+                        when (
+                            updatePartiallyReadNotification(
+                                manager = manager,
+                                groupKey = groupKey,
+                                tag = tag,
+                                sbn = sbn,
+                                readMessageIds = readMessageIds,
+                                remainingIds = remainingIds,
+                            )
+                        ) {
+                            PartialUpdateOutcome.UPDATED -> {
+                                registry[tag] = remainingIds
+                                registryChanged = true
+                                haveRemaining = true
+                            }
+                            PartialUpdateOutcome.CANCELLED -> {
+                                recentlyPostedAtMs.remove(tag)
+                                if (registry.remove(tag) != null) registryChanged = true
+                            }
+                            PartialUpdateOutcome.FAILED -> {
+                                haveRemaining = true
+                            }
                         }
                     } else {
                         if (registry[tag] != currentIds) {
@@ -556,6 +606,7 @@ class NativeNotificationRenderer(private val context: Context) {
                     isConversationTagForAccount(it, groupKey) && it !in handledTags
                 }
                 for (tag in orphanTags) {
+                    recentlyPostedAtMs.remove(tag)
                     registry.remove(tag)
                     registryChanged = true
                 }
@@ -568,6 +619,7 @@ class NativeNotificationRenderer(private val context: Context) {
                             manager.cancel(tag, NOTIFICATION_ID)
                         } catch (_: Throwable) {
                         }
+                        recentlyPostedAtMs.remove(tag)
                         registry.remove(tag)
                         registryChanged = true
                         continue
@@ -579,6 +631,7 @@ class NativeNotificationRenderer(private val context: Context) {
                             manager.cancel(tag, NOTIFICATION_ID)
                         } catch (_: Throwable) {
                         }
+                        recentlyPostedAtMs.remove(tag)
                         registry.remove(tag)
                         registryChanged = true
                     } else {
@@ -612,13 +665,13 @@ class NativeNotificationRenderer(private val context: Context) {
         sbn: StatusBarNotification,
         readMessageIds: Set<Int>,
         remainingIds: List<Int>,
-    ): Boolean {
-        if (!hasNotificationPermission()) return false
+    ): PartialUpdateOutcome {
+        if (!hasNotificationPermission()) return PartialUpdateOutcome.FAILED
         val existingStyle = try {
             NotificationCompat.MessagingStyle.extractMessagingStyleFromNotification(sbn.notification)
         } catch (_: Throwable) {
             null
-        } ?: return false
+        } ?: return PartialUpdateOutcome.FAILED
 
         val keptMessages = existingStyle.messages.filter { msg ->
             val id = msg.extras.getString(EXTRA_ZULIP_MESSAGE_ID)?.toIntOrNull()
@@ -629,7 +682,7 @@ class NativeNotificationRenderer(private val context: Context) {
                 manager.cancel(tag, sbn.id)
             } catch (_: Throwable) {
             }
-            return false
+            return PartialUpdateOutcome.CANCELLED
         }
 
         val rebuiltStyle = NotificationCompat.MessagingStyle(existingStyle.user)
@@ -660,6 +713,7 @@ class NativeNotificationRenderer(private val context: Context) {
             .setColor(ZULIP_BRAND_COLOR)
             .setSmallIcon(R.drawable.zulip_notification)
             .setGroup(groupKey)
+            .setGroupAlertBehavior(NotificationCompat.GROUP_ALERT_CHILDREN)
             .setStyle(rebuiltStyle)
             .setNumber(keptMessages.size)
             .addExtras(extras)
@@ -669,14 +723,15 @@ class NativeNotificationRenderer(private val context: Context) {
 
         return try {
             manager.notify(tag, sbn.id, updatedBuilder.build())
-            true
+            PartialUpdateOutcome.UPDATED
         } catch (_: Throwable) {
-            false
+            PartialUpdateOutcome.FAILED
         }
     }
 
     fun removeAllNotifications() {
         registryLock.withLock {
+            recentlyPostedAtMs.clear()
             saveRegistryLocked(emptyMap())
         }
         try {

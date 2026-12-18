@@ -6,6 +6,9 @@
     if (typeof cfg.fontSizePx === "number" && window.__zulipApplyFontSize) {
       window.__zulipApplyFontSize(cfg.fontSizePx);
     }
+    if (typeof cfg.appInBackground === "boolean" && window.__zulipSetAppBackground) {
+      window.__zulipSetAppBackground(cfg.appInBackground);
+    }
     if (window.__zulipReportMeta) {
       window.__zulipReportMeta();
     }
@@ -32,8 +35,109 @@
 
   let configuredServerUrl = String(cfg.serverUrl || "").replace(/\/+$/, "");
   let targetFontSizePx = typeof cfg.fontSizePx === "number" ? cfg.fontSizePx : 16;
+  let appInBackground = Boolean(cfg.appInBackground);
   let applyingFont = false;
   const mainViewStack = [];
+
+  function isBackgroundHidden() {
+    return Boolean(appInBackground || document.hidden || document.visibilityState === "hidden");
+  }
+
+  function isZulipNotificationAudio(el) {
+    if (!el) return false;
+    try {
+      if (el.id === "user-notification-sound-audio") return true;
+      if (typeof el.className === "string" && el.className.indexOf("notification-sound") !== -1) {
+        return true;
+      }
+      const src = String(el.currentSrc || el.src || "");
+      if (src.indexOf("notification_sounds") !== -1) return true;
+      if (typeof el.querySelector === "function" && el.querySelector('source[src*="notification_sounds"]')) {
+        return true;
+      }
+    } catch (e) {}
+    return false;
+  }
+
+  function pauseAllMediaElements() {
+    try {
+      const media = document.querySelectorAll("audio, video");
+      for (let i = 0; i < media.length; i += 1) {
+        try {
+          media[i].pause();
+        } catch (e) {}
+      }
+    } catch (e) {}
+  }
+
+  function installNotificationAndAudioGuards() {
+    try {
+      if (
+        typeof HTMLMediaElement !== "undefined" &&
+        HTMLMediaElement.prototype &&
+        typeof HTMLMediaElement.prototype.play === "function" &&
+        !HTMLMediaElement.prototype.play.__zulipHooked
+      ) {
+        const origPlay = HTMLMediaElement.prototype.play;
+        const wrappedPlay = function () {
+          if (isZulipNotificationAudio(this) || isBackgroundHidden()) {
+            try {
+              this.pause();
+            } catch (e) {}
+            return Promise.resolve();
+          }
+          return origPlay.apply(this, arguments);
+        };
+        wrappedPlay.__zulipHooked = true;
+        HTMLMediaElement.prototype.play = wrappedPlay;
+      }
+    } catch (e) {}
+
+    try {
+      if (
+        typeof navigator !== "undefined" &&
+        typeof navigator.vibrate === "function" &&
+        !navigator.vibrate.__zulipHooked
+      ) {
+        const origVibrate = navigator.vibrate.bind(navigator);
+        const wrappedVibrate = function () {
+          if (isBackgroundHidden()) {
+            return false;
+          }
+          return origVibrate.apply(navigator, arguments);
+        };
+        wrappedVibrate.__zulipHooked = true;
+        navigator.vibrate = wrappedVibrate;
+      }
+    } catch (e) {}
+
+    try {
+      function ZulipDisabledNotification() {}
+      ZulipDisabledNotification.permission = "denied";
+      ZulipDisabledNotification.requestPermission = function (callback) {
+        if (typeof callback === "function") {
+          try {
+            callback("denied");
+          } catch (e) {}
+        }
+        return Promise.resolve("denied");
+      };
+      ZulipDisabledNotification.prototype.close = function () {};
+      Object.defineProperty(window, "Notification", {
+        configurable: true,
+        writable: true,
+        value: ZulipDisabledNotification,
+      });
+    } catch (e) {}
+
+    try {
+      document.addEventListener("visibilitychange", () => {
+        if (isBackgroundHidden()) {
+          pauseAllMediaElements();
+        }
+      });
+    } catch (e) {}
+  }
 
   function nativeBridge() {
     return window.ZulipNative || null;
@@ -564,6 +668,12 @@
     configuredServerUrl = String(url || "").replace(/\/+$/, "");
   };
   window.__zulipApplyFontSize = applyFontSize;
+  window.__zulipSetAppBackground = function (inBg) {
+    appInBackground = Boolean(inBg);
+    if (appInBackground) {
+      pauseAllMediaElements();
+    }
+  };
   window.__zulipNavigateHash = function (hash) {
     try {
       if (hash) {
@@ -574,6 +684,7 @@
   window.__zulipHandleSpaBack = handleSpaBack;
   window.__zulipReportMeta = reportMeta;
 
+  installNotificationAndAudioGuards();
   installNetworkHooks();
   setupLinkAndPopupHandlers();
   recordCurrentHash();

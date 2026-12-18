@@ -5,6 +5,8 @@ import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
+import android.os.Handler
+import android.os.Looper
 import androidx.core.content.ContextCompat
 import com.zulip.webview.background.BackgroundSyncPrefs
 import com.zulip.webview.background.NativeNotificationRenderer
@@ -19,6 +21,7 @@ import java.util.concurrent.Executors
 
 class ZulipApplication : Application() {
     private val unlockSyncExecutor = Executors.newSingleThreadExecutor()
+    private val mainHandler = Handler(Looper.getMainLooper())
 
     @Volatile
     private var lastUnlockSyncEpochMs: Long = 0L
@@ -73,17 +76,17 @@ class ZulipApplication : Application() {
                     if (serverUrl.isNullOrBlank() || userId <= 0) return
 
                     lastUnlockSyncEpochMs = now
-                    unlockSyncExecutor.execute {
-                        val hasActive = NativeNotificationRenderer(appContext)
-                            .hasActiveNotificationsForAccount(serverUrl, userId)
-                        if (!hasActive) return@execute
-                        val status = BackgroundSyncPrefs.getStatus(appContext)
-                        if (status.isAppInForeground) {
-                            ZulipPollEngine.reconcileActiveNotifications(appContext)
-                        } else {
-                            ZulipPollEngine.runPoll(appContext, force = false)
-                        }
-                    }
+                    mainHandler.postDelayed(
+                        {
+                            unlockSyncExecutor.execute {
+                                val hasActive = NativeNotificationRenderer(appContext)
+                                    .hasActiveNotificationsForAccount(serverUrl, userId)
+                                if (!hasActive) return@execute
+                                ZulipPollEngine.reconcileActiveNotifications(appContext)
+                            }
+                        },
+                        UNLOCK_SETTLE_DELAY_MS,
+                    )
                 }
             }
             ContextCompat.registerReceiver(
@@ -97,5 +100,6 @@ class ZulipApplication : Application() {
 
     companion object {
         private const val UNLOCK_SYNC_DEBOUNCE_MS = 15_000L
+        private const val UNLOCK_SETTLE_DELAY_MS = 750L
     }
 }

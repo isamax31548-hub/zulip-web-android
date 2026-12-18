@@ -71,7 +71,7 @@ class ZulipSessionApiClient(private val context: Context) {
     companion object {
         private const val CONNECT_TIMEOUT_MS = 8_000
         private const val READ_TIMEOUT_MS = 10_000
-        private const val USER_AGENT = "ZulipWebAndroid/1.3.3 (Android; Chromium/160)"
+        private const val USER_AGENT = "ZulipWebAndroid/1.3.4 (Android; Chromium/160)"
 
         private val CSRF_INPUT_REGEX_1 = Regex(
             """<input[^>]*name=["']csrfmiddlewaretoken["'][^>]*value=["']([^"']+)["']""",

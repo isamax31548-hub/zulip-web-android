@@ -80,19 +80,74 @@ class AppUpdaterTest {
     }
 
     @Test
-    fun shouldAutoCheckNowRespectsEnableFlagAnd24hWindow() {
-        val dayMs = 24L * 60L * 60L * 1000L
+    fun shouldAutoCheckNowRespectsEnableFlagAndIntervals() {
+        val bgIntervalMs = AppUpdater.CHECK_INTERVAL_MS
+        val fgIntervalMs = AppUpdater.FOREGROUND_CHECK_INTERVAL_MS
+        assertEquals(15L * 60L * 1000L, bgIntervalMs)
+        assertEquals(2L * 60L * 1000L, fgIntervalMs)
+
         val enabledRecent = BackgroundSyncPrefs.UpdatePrefs(
             autoCheckEnabled = true,
             githubRepo = BackgroundSyncPrefs.DEFAULT_GITHUB_REPO,
             lastCheckEpochMs = 1_000_000L,
             skippedTag = null,
         )
-        assertFalse(AppUpdater.shouldAutoCheckNow(enabledRecent, nowMs = 1_000_000L + dayMs - 1_000L))
-        assertTrue(AppUpdater.shouldAutoCheckNow(enabledRecent, nowMs = 1_000_000L + dayMs + 1_000L))
+        assertFalse(AppUpdater.shouldAutoCheckNow(enabledRecent, nowMs = 1_000_000L + bgIntervalMs - 1_000L))
+        assertTrue(AppUpdater.shouldAutoCheckNow(enabledRecent, nowMs = 1_000_000L + bgIntervalMs + 1_000L))
+
+        assertFalse(
+            AppUpdater.shouldAutoCheckNow(
+                enabledRecent,
+                nowMs = 1_000_000L + fgIntervalMs - 1_000L,
+                intervalMs = fgIntervalMs,
+            ),
+        )
+        assertTrue(
+            AppUpdater.shouldAutoCheckNow(
+                enabledRecent,
+                nowMs = 1_000_000L + fgIntervalMs + 1_000L,
+                intervalMs = fgIntervalMs,
+            ),
+        )
 
         val disabled = enabledRecent.copy(autoCheckEnabled = false)
-        assertFalse(AppUpdater.shouldAutoCheckNow(disabled, nowMs = 1_000_000L + dayMs * 10))
+        assertFalse(AppUpdater.shouldAutoCheckNow(disabled, nowMs = 1_000_000L + bgIntervalMs * 10))
+        assertFalse(
+            AppUpdater.shouldAutoCheckNow(
+                disabled,
+                nowMs = 1_000_000L + fgIntervalMs * 10,
+                intervalMs = fgIntervalMs,
+            ),
+        )
+    }
+
+    @Test
+    fun extractTagFromReleaseRedirectParsesValidAndInvalidLocations() {
+        assertEquals(
+            "v1.3.7",
+            AppUpdater.extractTagFromReleaseRedirect(
+                "https://github.com/isamax31548-hub/zulip-web-android/releases/tag/v1.3.7",
+            ),
+        )
+        assertEquals(
+            "v1.3.7",
+            AppUpdater.extractTagFromReleaseRedirect(
+                "/isamax31548-hub/zulip-web-android/releases/tag/v1.3.7?ref=latest#top",
+            ),
+        )
+        assertEquals(
+            "v1.3.7+1",
+            AppUpdater.extractTagFromReleaseRedirect(
+                "https://github.com/isamax31548-hub/zulip-web-android/releases/tag/v1.3.7%2B1",
+            ),
+        )
+        assertNull(
+            AppUpdater.extractTagFromReleaseRedirect(
+                "https://github.com/isamax31548-hub/zulip-web-android/releases",
+            ),
+        )
+        assertNull(AppUpdater.extractTagFromReleaseRedirect(""))
+        assertNull(AppUpdater.extractTagFromReleaseRedirect(null))
     }
 
     @Test

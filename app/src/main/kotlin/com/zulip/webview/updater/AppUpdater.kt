@@ -33,6 +33,7 @@ import java.io.IOException
 import java.io.InputStream
 import java.net.HttpURLConnection
 import java.net.URL
+import java.net.URLDecoder
 import java.security.MessageDigest
 import java.util.Locale
 import java.util.concurrent.Executors
@@ -44,7 +45,8 @@ object AppUpdater {
     private const val CONNECT_TIMEOUT_MS = 8_000
     private const val READ_TIMEOUT_MS = 10_000
     private const val DOWNLOAD_READ_TIMEOUT_MS = 30_000
-    const val CHECK_INTERVAL_MS = 24L * 60L * 60L * 1000L
+    const val CHECK_INTERVAL_MS = 15L * 60L * 1000L
+    const val FOREGROUND_CHECK_INTERVAL_MS = 2L * 60L * 1000L
     private const val MAX_REDIRECTS = 6
 
     const val UPDATE_CHANNEL_ID = "app-updates"
@@ -222,16 +224,108 @@ object AppUpdater {
     fun shouldAutoCheckNow(
         prefs: BackgroundSyncPrefs.UpdatePrefs,
         nowMs: Long = System.currentTimeMillis(),
+        intervalMs: Long = CHECK_INTERVAL_MS,
     ): Boolean {
         if (!prefs.autoCheckEnabled) return false
-        return nowMs - prefs.lastCheckEpochMs >= CHECK_INTERVAL_MS
+        return nowMs - prefs.lastCheckEpochMs >= intervalMs
     }
 
-    fun checkLatestRelease(context: Context, repoOverride: String? = null): CheckResult = checkLock.withLock {
+    private sealed class ProbeTagResult {
+        data class Tag(val tagName: String) : ProbeTagResult()
+        data object NoReleases : ProbeTagResult()
+        data object Unavailable : ProbeTagResult()
+    }
+
+    internal fun extractTagFromReleaseRedirect(locationHeader: String?): String? {
+        val raw = locationHeader?.trim()?.takeIf { it.isNotEmpty() } ?: return null
+        val clean = raw.substringBefore('?').substringBefore('#').trimEnd('/')
+        val marker = "/releases/tag/"
+        val idx = clean.indexOf(marker)
+        if (idx == -1) return null
+        val rawTag = clean.substring(idx + marker.length).substringBefore('/').trim()
+        if (rawTag.isEmpty()) return null
+        return try {
+            URLDecoder.decode(rawTag, "UTF-8").trim().takeIf { it.isNotEmpty() }
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    private fun probeLatestReleaseTag(slug: String): ProbeTagResult {
+        val probeUrl = "https://github.com/$slug/releases/latest"
+        var conn: HttpURLConnection? = null
+        return try {
+            conn = (URL(probeUrl).openConnection() as HttpURLConnection).apply {
+                requestMethod = "HEAD"
+                instanceFollowRedirects = false
+                connectTimeout = CONNECT_TIMEOUT_MS
+                readTimeout = READ_TIMEOUT_MS
+                setRequestProperty("User-Agent", "ZulipWebAndroid-Updater")
+            }
+            val code = conn.responseCode
+            when {
+                code in 301..308 -> {
+                    val location = conn.getHeaderField("Location")
+                    val tag = extractTagFromReleaseRedirect(location)
+                    when {
+                        tag != null -> ProbeTagResult.Tag(tag)
+                        location != null &&
+                            location.substringBefore('?').substringBefore('#').trimEnd('/').endsWith("/releases") ->
+                            ProbeTagResult.NoReleases
+                        else -> ProbeTagResult.Unavailable
+                    }
+                }
+                code == 404 -> ProbeTagResult.NoReleases
+                else -> ProbeTagResult.Unavailable
+            }
+        } catch (_: Exception) {
+            ProbeTagResult.Unavailable
+        } finally {
+            conn?.disconnect()
+        }
+    }
+
+    fun checkLatestRelease(
+        context: Context,
+        repoOverride: String? = null,
+        forceApiRefresh: Boolean = false,
+    ): CheckResult = checkLock.withLock {
         val appContext = context.applicationContext
         val prefs = BackgroundSyncPrefs.getUpdatePrefs(appContext)
         val slug = normalizeRepoSlug(repoOverride ?: prefs.githubRepo)
             ?: return CheckResult.Error("Некорректный адрес GitHub-репозитория")
+        val isDefaultConfiguredRepo = repoOverride == null ||
+            normalizeRepoSlug(prefs.githubRepo).equals(slug, ignoreCase = true)
+        val (installedName, installedCode) = getInstalledVersion(appContext)
+
+        if (!forceApiRefresh) {
+            when (val probe = probeLatestReleaseTag(slug)) {
+                is ProbeTagResult.NoReleases -> {
+                    BackgroundSyncPrefs.recordUpdateCheckTime(appContext)
+                    if (isDefaultConfiguredRepo) {
+                        clearPendingReleaseState(appContext)
+                    }
+                    return CheckResult.NoReleasesYet
+                }
+                is ProbeTagResult.Tag -> {
+                    if (!isNewerVersion(installedName, installedCode, probe.tagName, null)) {
+                        BackgroundSyncPrefs.recordUpdateCheckTime(appContext)
+                        if (isDefaultConfiguredRepo) {
+                            clearPendingReleaseState(appContext)
+                        }
+                        return CheckResult.UpToDate(installedName)
+                    }
+                    if (isDefaultConfiguredRepo) {
+                        val cached = getValidPendingRelease(appContext)
+                        if (cached != null && cached.tagName.equals(probe.tagName, ignoreCase = true)) {
+                            BackgroundSyncPrefs.recordUpdateCheckTime(appContext)
+                            return CheckResult.UpdateAvailable(cached)
+                        }
+                    }
+                }
+                is ProbeTagResult.Unavailable -> Unit
+            }
+        }
 
         val apiUrl = "https://api.github.com/repos/$slug/releases/latest"
         return try {
@@ -256,7 +350,6 @@ object AppUpdater {
                 val release = parseReleaseJson(bodyText)
                     ?: return CheckResult.NoReleasesYet
 
-                val (installedName, installedCode) = getInstalledVersion(appContext)
                 if (isNewerVersion(installedName, installedCode, release.tagName, release.releaseVersionCode)) {
                     BackgroundSyncPrefs.setPendingUpdateReleaseJson(appContext, release.toJson().toString())
                     CheckResult.UpdateAvailable(release)

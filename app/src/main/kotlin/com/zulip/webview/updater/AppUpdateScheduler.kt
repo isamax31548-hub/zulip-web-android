@@ -44,10 +44,10 @@ object AppUpdateScheduler {
             .build()
 
         val dailyWork = PeriodicWorkRequestBuilder<AppUpdateCheckWorker>(
-            24,
-            TimeUnit.HOURS,
-            2,
-            TimeUnit.HOURS,
+            15,
+            TimeUnit.MINUTES,
+            5,
+            TimeUnit.MINUTES,
         )
             .setConstraints(constraints)
             .build()
@@ -55,7 +55,7 @@ object AppUpdateScheduler {
         try {
             WorkManager.getInstance(appContext).enqueueUniquePeriodicWork(
                 DAILY_UPDATE_WORK_NAME,
-                ExistingPeriodicWorkPolicy.KEEP,
+                ExistingPeriodicWorkPolicy.UPDATE,
                 dailyWork,
             )
         } catch (_: Throwable) {

@@ -368,7 +368,7 @@ class SettingsActivity : AppCompatActivity() {
         root.addView(appVersionText)
 
         autoUpdateSwitch = SwitchCompat(this).apply {
-            text = "Автоматически проверять обновления (раз в сутки)"
+            text = "Автоматически проверять обновления в фоне (каждые 15 мин)"
             textSize = 15f
             setPadding(0, gap / 2, 0, gap / 2)
             setOnCheckedChangeListener { _, _ ->
@@ -604,7 +604,7 @@ class SettingsActivity : AppCompatActivity() {
 
         checkUpdateBtn.isEnabled = false
         executor.execute {
-            val res = AppUpdater.checkLatestRelease(applicationContext, repoOverride = slug)
+            val res = AppUpdater.checkLatestRelease(applicationContext, repoOverride = slug, forceApiRefresh = true)
             runOnUiThread {
                 if (isFinishing || isDestroyed) return@runOnUiThread
                 checkUpdateBtn.isEnabled = true

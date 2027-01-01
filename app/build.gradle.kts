@@ -27,8 +27,8 @@ android {
         applicationId = "com.zulipmobile.webview"
         minSdk = 29
         targetSdk = 36
-        versionCode = 16
-        versionName = "1.3.6"
+        versionCode = 17
+        versionName = "1.3.7"
         ndk {
             abiFilters += "arm64-v8a"
         }

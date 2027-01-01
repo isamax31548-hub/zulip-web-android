@@ -12,6 +12,7 @@ import com.zulip.webview.background.BackgroundSyncPrefs
 import com.zulip.webview.background.NativeNotificationRenderer
 import com.zulip.webview.background.ZulipPollEngine
 import com.zulip.webview.updater.AppUpdateScheduler
+import com.zulip.webview.updater.AppUpdater
 import org.chromium.base.ApplicationStatus
 import org.chromium.base.ContextUtils
 import org.chromium.base.PathUtils
@@ -73,12 +74,13 @@ class ZulipApplication : Application() {
                     val session = BackgroundSyncPrefs.getSession(appContext)
                     val serverUrl = session.serverUrl
                     val userId = session.userId
-                    if (serverUrl.isNullOrBlank() || userId <= 0) return
 
                     lastUnlockSyncEpochMs = now
                     mainHandler.postDelayed(
                         {
                             unlockSyncExecutor.execute {
+                                runCatching { AppUpdater.maybeRunBackgroundCheck(appContext) }
+                                if (serverUrl.isNullOrBlank() || userId <= 0) return@execute
                                 val hasActive = NativeNotificationRenderer(appContext)
                                     .hasActiveNotificationsForAccount(serverUrl, userId)
                                 if (!hasActive) return@execute

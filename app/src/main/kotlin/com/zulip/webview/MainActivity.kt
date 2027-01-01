@@ -797,7 +797,7 @@ class MainActivity : AppCompatActivity(), ChromiumEngineHolder.BridgeListener {
         if (!isCheckingUpdate.compareAndSet(false, true)) return
         verifyExecutor.execute {
             try {
-                val result = AppUpdater.checkLatestRelease(appCtx)
+                val result = AppUpdater.checkLatestRelease(appCtx, forceApiRefresh = true)
                 if (result is AppUpdater.CheckResult.UpdateAvailable) {
                     runOnUiThread {
                         if (!isFinishing && !isDestroyed) {
@@ -823,7 +823,7 @@ class MainActivity : AppCompatActivity(), ChromiumEngineHolder.BridgeListener {
         val prefs = BackgroundSyncPrefs.getUpdatePrefs(appCtx)
         if (!prefs.autoCheckEnabled) return
 
-        if (!AppUpdater.shouldAutoCheckNow(prefs)) {
+        if (!AppUpdater.shouldAutoCheckNow(prefs, intervalMs = AppUpdater.FOREGROUND_CHECK_INTERVAL_MS)) {
             val pending = AppUpdater.getValidPendingRelease(appCtx)
             if (pending != null &&
                 pending.tagName != prefs.skippedTag &&

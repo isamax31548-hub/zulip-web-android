@@ -294,9 +294,18 @@ object BackgroundSyncPrefs {
 
     fun saveAutoUpdatePrefs(context: Context, autoCheckEnabled: Boolean, githubRepo: String) {
         val cleanedRepo = githubRepo.trim().ifEmpty { DEFAULT_GITHUB_REPO }
-        prefs(context).edit {
+        val p = prefs(context)
+        val prevRepo = p.getString(KEY_GITHUB_REPO, null)?.trim()?.takeIf { it.isNotEmpty() }
+            ?: DEFAULT_GITHUB_REPO
+        val repoChanged = cleanedRepo != prevRepo
+        p.edit {
             putBoolean(KEY_AUTO_UPDATE_ENABLED, autoCheckEnabled)
             putString(KEY_GITHUB_REPO, cleanedRepo)
+            if (repoChanged) {
+                putLong(KEY_LAST_UPDATE_CHECK_MS, 0L)
+                remove(KEY_PENDING_UPDATE_RELEASE_JSON)
+                remove(KEY_LAST_NOTIFIED_UPDATE_TAG)
+            }
         }
     }
 
